@@ -18,10 +18,11 @@ from pathlib import Path
 from unittest import mock
 
 from qtutils.qt import QtCore, QtGui, QtWidgets
+from labscript_utils.qtwidgets.fingertab import FingerTabWidget
 
 import runmanager.globals_file as globals_file
 # fixtures stubs the splash and does the guarded import of the application.
-from fixtures import Editor, FingerTabWidget, GroupTab, RunManager, main_module
+from fixtures import Editor, GroupTab, RunManager, main_module
 
 
 def send_click(view, pos, modifiers=QtCore.Qt.KeyboardModifier.NoModifier):

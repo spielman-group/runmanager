@@ -34,6 +34,7 @@ import types
 
 from labscript_utils.labconfig import LabConfig
 from qtutils import UiLoader
+from labscript_utils.qtwidgets.fingertab import FingerTabWidget
 import tomli_w
 
 
@@ -71,7 +72,6 @@ _stub_splash_module()
 
 import runmanager.__main__ as main_module  # noqa: E402
 from runmanager.__main__ import (  # noqa: E402
-    FingerTabWidget,
     GroupTab,
     RunManager,
     RunmanagerServer,
@@ -90,7 +90,6 @@ from runmanager.widgets import Editor  # noqa: E402
 # borrow a method from it.
 __all__ = [
     'Editor',
-    'FingerTabWidget',
     'GroupTab',
     'RunManager',
     'RunmanagerServer',

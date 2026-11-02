@@ -34,6 +34,7 @@ import unittest
 from unittest import mock
 
 import labscript_utils.h5_lock, h5py
+from labscript_utils.qtwidgets.fingertab import FingerTabWidget
 import numpy as np
 from qtutils import inmain
 from qtutils.qt.QtCore import QCoreApplication, QEvent, Qt
@@ -51,7 +52,6 @@ from runmanager.client import (
 # application, once, for every test module. Importing
 # runmanager.__main__ here instead would show the startup banner.
 from fixtures import (
-    FingerTabWidget,
     GroupTab,
     RunManager,
     RunmanagerServer,

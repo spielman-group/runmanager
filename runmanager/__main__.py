@@ -70,17 +70,16 @@ from labscript_utils.lookup_format import unescape_braces
 from labscript_utils.setup_logging import setup_logging
 import labscript_utils.shared_drive as shared_drive
 from labscript_utils.qtwidgets.link_indicator import LinkIndicator
+from labscript_utils.qtwidgets.fingertab import FingerTabWidget, TabToolButton
 from labscript_utils.qtwidgets.themed_window import FirstPaintWindow, ThemedWindow
 from labscript_utils.text_editor import open_in_editor
 from runmanager.widgets import (
     AlternatingColorModel,
     CenteredCheckDelegate,
     DummyRowModel,
-    FingerTabWidget,
     GlobalsTreeView,
     ItemDelegate,
     ModelItem,
-    TabToolButton,
     TreeView,
     engage_button_style_sheet,
     expression_cell_colors,
