@@ -63,7 +63,6 @@ from labscript_utils.qtwidgets.application import (
     LabscriptGuiApplication,
     exec_qapplication,
     monospace_font,
-    setup_application,
 )
 from labscript_utils.file_utils import next_available_indexed_filepath
 from labscript_utils.lookup_format import unescape_braces
@@ -4471,7 +4470,6 @@ if __name__ == "__main__":
     labscript_utils.excepthook.set_logger(logger)
     logger.info('\n\n===============starting===============\n')
     qapplication = splash.qapplication
-    setup_application(qapplication)
     port = LabConfig().getint('ports', 'runmanager', fallback=DEFAULT_PORT)
     if port_in_use(port):
         message = (
