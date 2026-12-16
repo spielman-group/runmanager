@@ -1776,7 +1776,7 @@ class SequenceContinuityTests(unittest.TestCase):
         )
         self.app.offer_shot()
 
-        sequence = self.app.queue_controller.get_queued_sequence_attrs(sent)
+        sequence, _, _ = self.app.queue_controller.get_queued_sequence(sent)
         self.app.queue_manager.clear()
         added = self.add_shots(2, sent, index_start=0, sequence_attrs=sequence)
 
@@ -1827,7 +1827,7 @@ class DeletedAnchorTests(unittest.TestCase):
             'and the next batch is still numbered after it',
         )
         self.assertEqual(
-            self.app.queue_controller.get_queued_sequence_attrs(sent),
+            self.app.queue_controller.get_queued_sequence(sent)[0],
             self.SEQUENCE,
             'and joins the sequence runmanager recorded for it',
         )

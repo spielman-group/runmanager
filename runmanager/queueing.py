@@ -235,7 +235,7 @@ class QueueController:
         self.paused = False
         self.last_sent_from_queue = None
         # The sequence of that shot, whose row has left the queue.
-        self.last_sent_sequence_attrs = None
+        self.last_sent_sequence = None
         self._items = []
         # The record of each shot that left the queue this session, as it was
         # when it left, and of each shot compiled without being queued.
@@ -526,19 +526,23 @@ class QueueController:
         with self._lock:
             return list(self._row_statuses())
 
-    def get_queued_sequence_attrs(self, path):
-        """The sequence attributes of the shot at ``path``, or None if none is recorded.
+    def get_queued_sequence(self, path):
+        """The sequence attributes, run number and naming format of the shot at ``path``.
 
-        The last matching row answers, so a newer row wins over an older one."""
+        The last matching row answers, so a newer row wins over an older one.
+        Returns None when no sequence is recorded."""
         with self._lock:
             for item in reversed(self._items):
                 if item['path'] == path:
-                    return dict(item['sequence_attrs']) or None
+                    if not item['sequence_attrs']:
+                        return None
+                    return dict(item['sequence_attrs']), item['run_no'], item.get('name_format')
             if (
-                self.last_sent_sequence_attrs
+                self.last_sent_sequence is not None
                 and self.last_sent_from_queue == os.path.abspath(path)
             ):
-                return dict(self.last_sent_sequence_attrs)
+                attrs, run_no, name_format = self.last_sent_sequence
+                return dict(attrs), run_no, name_format
         return None
 
     def get_shot_path(self, shot_id):
@@ -576,7 +580,7 @@ class QueueController:
                 )
             return items
 
-    def set_last_sent_from_queue(self, value, sequence_attrs=None):
+    def set_last_sent_from_queue(self, value, sequence=None):
         """Record the last shot handed out, by local path, and its sequence.
 
         Returns whether that changed which shot it is."""
@@ -585,7 +589,7 @@ class QueueController:
         else:
             value = None
         with self._lock:
-            self.last_sent_sequence_attrs = dict(sequence_attrs or {}) or None
+            self.last_sent_sequence = sequence
             if self.last_sent_from_queue == value:
                 return False
             self.last_sent_from_queue = value
@@ -995,8 +999,8 @@ class QueueManager(QtCore.QObject):
         if changed:
             self.queueChanged.emit()
 
-    def set_last_sent_from_queue(self, value, sequence_attrs=None):
-        if self.controller.set_last_sent_from_queue(value, sequence_attrs):
+    def set_last_sent_from_queue(self, value, sequence=None):
+        if self.controller.set_last_sent_from_queue(value, sequence):
             self.queueChanged.emit()
 
     def delete_shot_files(self, paths):

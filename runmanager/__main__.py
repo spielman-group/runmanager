@@ -19,6 +19,7 @@ import html
 import logging
 import os
 import random
+import string
 import sys
 import labscript_utils.excepthook
 labscript_utils.excepthook.install()
@@ -2041,14 +2042,13 @@ class RunManager(LabscriptGuiApplication):
         if indexed_path_base is not None and (mode.clears_queue or sequence is None):
             # Read before the Clear, which takes the anchor's row and the
             # sequence recorded with it.
-            sequence_attrs = self.queue_controller.get_queued_sequence_attrs(
-                indexed_path_base
-            )
-            if sequence_attrs is None:
+            anchor_sequence = self.queue_controller.get_queued_sequence(indexed_path_base)
+            if anchor_sequence is None:
                 raise SequenceRefused(
                     f'Cannot add shots to the sequence of {indexed_path_base}: '
                     'runmanager has no record of its sequence.'
                 )
+            sequence_attrs, anchor_run, name_format = anchor_sequence
             if mode.clears_queue:
                 # Numbering starts from 0 again, taking back the names the
                 # shots being deleted gave up; the ones whose files are still
@@ -2058,6 +2058,8 @@ class RunManager(LabscriptGuiApplication):
                 key = (sequence_attrs['sequence_id'], sequence_attrs['sequence_index'])
                 if key in self.sequences:
                     sequence = key
+                elif name_format is not None:
+                    index_start = anchor_run + 1
         if sequence is not None:
             sequence_id, sequence_index = sequence
             # An id alone names the one sequence recorded with it.
@@ -2116,6 +2118,12 @@ class RunManager(LabscriptGuiApplication):
                     'n_runs': run_file_info['n_runs'],
                 }
             )
+        # Older naming formats can recover their sequence from the trailing number.
+        if name_format is not None and any(
+            field == 'run_number' for _, field, _, _ in string.Formatter().parse(name_format[1])
+        ):
+            for record in queue_records:
+                record['name_format'] = name_format
         # For a later batch to join. Its next run number is kept here rather
         # than read from files, which shots still being compiled do not have,
         # and never goes down, though a replacement numbers from 0 again.
@@ -3867,8 +3875,11 @@ class RunManager(LabscriptGuiApplication):
             self.discard_default_shot()
         agnostic_path = shared_drive.path_to_agnostic(item['path'])
         if not item['default_shot']:
+            sequence = None
+            if item['sequence_attrs']:
+                sequence = dict(item['sequence_attrs']), item['run_no'], item.get('name_format')
             self.queue_manager.set_last_sent_from_queue(
-                agnostic_path, item['sequence_attrs']
+                agnostic_path, sequence
             )
         return {
             'state': PROVIDER_SHOT,

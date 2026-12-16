@@ -34,6 +34,7 @@ import unittest
 from unittest import mock
 
 import labscript_utils.h5_lock, h5py
+from labscript_utils.labconfig import load_appconfig, save_appconfig
 from labscript_utils.qtwidgets.fingertab import FingerTabWidget
 import numpy as np
 from qtutils import inmain
@@ -348,6 +349,75 @@ class SubmitShotsTests(RemoteCommandTestCase):
             'and the shot queued when the batch arrived is queued still: a '
             'remote submission adds to the queue, never replaces it',
         )
+
+    def test_dataset_submissions_name_shots_and_number_sets_per_batch(self):
+        self.app.labscript_file = os.path.join(self.directory, 'MOT_Dataset.py')
+        self.app.previous_default_output_folder = self.directory
+        now = datetime.datetime(2026, 4, 21, 14, 7, 58)
+        clock = types.SimpleNamespace(datetime=types.SimpleNamespace(now=lambda: now))
+        batch_starts = set()
+        with mock.patch.object(runmanager.compiler, 'datetime', clock):
+            for batch in (8, 99):
+                self.app.exp_config = labconfig(
+                    self.directory,
+                    output_parent_format=f'%%Y/%%m/%%d/Batch_{batch:02d}',
+                    output_folder_format='Set_{sequence_index:04d}',
+                    filename_prefix_format=(
+                        f'%%Y_%%m_%%d_Batch_{batch:02d}_'
+                        'Set_{sequence_index:04d}_Shot_{run_number:02d}_{script_basename}'
+                    ),
+                )
+                for set_number in range(2):
+                    receipts = self.submit(*({'x': shot} for shot in range(5)))
+                    if set_number == 0:
+                        batch_starts.add(receipts[0]['sequence_id'])
+                    folder = os.path.normpath(os.path.join(
+                        self.directory, 'MOT_Dataset', f'2026/04/21/Batch_{batch:02d}',
+                        f'Set_{set_number:04d}',
+                    ))
+                    self.app.compiling.set()
+                    wait_for(lambda: all(
+                        os.path.normpath(receipt['path']) in self.app.compiled
+                        for receipt in receipts
+                    ))
+                    for shot, receipt in enumerate(receipts):
+                        filename = (f'2026_04_21_Batch_{batch:02d}_Set_{set_number:04d}'
+                                    f'_Shot_{shot:02d}_MOT_Dataset.h5')
+                        self.assertEqual(os.path.normpath(receipt['path']), os.path.join(folder, filename))
+                        self.assertEqual(receipt['run_number'], shot)
+                        with h5py.File(receipt['path'], 'r') as h5:
+                            self.assertEqual(h5.attrs['sequence_index'], set_number)
+                            self.assertEqual(h5.attrs['run number'], shot)
+                            self.assertEqual(h5.attrs['n_runs'], 5)
+                    now += datetime.timedelta(microseconds=1)
+        self.assertEqual(len(batch_starts), 2)
+
+    def test_the_last_set_keeps_its_filename_format_after_queue_restore(self):
+        self.app.exp_config = labconfig(
+            self.directory, filename_prefix_format='Shot_{run_number:02d}_{script_basename}'
+        )
+        self.app.queue_compile_mode_combo.currentData = lambda: COMPILE_MODE_LAZY
+        first, _ = self.submit({'x': 1}, {'x': 2})
+        saved_queue = self.app.queue_controller.get_save_data()
+        # The first shot has finished and the next one is waiting across startup.
+        saved_queue['items'] = [
+            item for item in saved_queue['items'] if item['shot_id'] != first['shot_id']
+        ]
+        open(first['path'], 'w').close()
+        saved_path = save_appconfig(
+            os.path.join(self.directory, 'queue.toml'), {'queue_state': saved_queue}
+        )
+        self.app.sequences.clear()
+        self.app.queue_controller.restore_save_data(load_appconfig(saved_path)['queue_state'])
+
+        [added] = self.app.engage(main_module.SUBMISSION_MODE_LAST_SEQUENCE)
+
+        self.assertEqual(os.path.basename(added['path']), 'Shot_02_experiment.h5')
+        self.assertEqual(added['run_no'], 2)
+        [replacement] = self.app.engage(main_module.SUBMISSION_MODE_LAST_SEQUENCE_CLEAR_QUEUE)
+        self.assertEqual(os.path.basename(replacement['path']), 'Shot_01_experiment.h5')
+        self.assertEqual(replacement['run_no'], 1)
+        self.assertTrue(os.path.exists(first['path']))
 
     def test_a_batch_of_no_entries_submits_nothing_and_says_so(self):
         # A caller that generated no entries this round has asked for
@@ -1014,7 +1084,7 @@ class SubmissionAnchorTests(RemoteCommandTestCase):
         # the item being clicked; the shot it was sent is the sequence the
         # operator was looking at, so the batch joins that.
         sent = os.path.join(self.directory, 'experiment_007.h5')
-        self.app.queue_manager.set_last_sent_from_queue(sent, dict(self.SEQUENCE))
+        self.app.queue_manager.set_last_sent_from_queue(sent, (dict(self.SEQUENCE), 7, None))
 
         records = self.app.engage(main_module.SUBMISSION_MODE_LAST_SEQUENCE)
 

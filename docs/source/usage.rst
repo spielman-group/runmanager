@@ -70,7 +70,8 @@ in a toolbar at the top of the runmanager interface, which is always visible. Th
     `output_folder_format` in the `[runmanager]` section of the labconfig, which is by
     default `%Y/%m/%d/{sequence_index:05d}`: the date and the index of the sequence on that
     day. The file name of each shot is `filename_prefix_format` from the same section, by
-    default `{sequence_timestamp}_{script_basename}`, followed by the shot number. While
+    default `{sequence_timestamp}_{script_basename}`, followed by the shot number. See
+    :ref:`usage:Where shot files are written` for Batch folders and custom filenames. While
     the folder is the default, runmanager updates it when the date or the sequence index
     changes, so that each sequence is in a folder of its own. If BLACS or lyse run on
     another computer, the folder must be on a drive that is shared with that computer
@@ -492,6 +493,36 @@ configuration, which default to ``%Y/%m/%d/{sequence_index:05d}`` and
 sequence claims a new sequence index, so an ordinary sequence gets a numbered
 directory of its own and its shots are named with an index suffix within it. An
 engage that adds shots to a sequence claims none.
+
+An optional ``output_parent_format`` adds a relative folder beneath the script's
+storage folder and keeps the sequence counter there. It accepts date directives
+and ``{script_basename}``. Paths that leave the script's storage folder are
+refused. ``output_folder_format`` still supplies the sequence subfolder when
+Runmanager uses its default output folder. With a configured parent, sequence
+IDs record subsecond start times to distinguish Batches started within the same
+second when lyse groups their shots.
+
+Use one ``{run_number}`` or zero-padded field such as ``{run_number:02d}`` in
+``filename_prefix_format`` to place the number after fixed text in the filename.
+The folder and the rest of the name are fixed for the sequence when that field is
+used. When the field is omitted, Runmanager appends the number as usual.
+
+For a Dario-compatible Batch, start with an unused Batch folder and set the
+following values in labconfig. Double percent signs are required in labconfig
+date formats.
+
+.. code-block:: toml
+
+    [runmanager]
+    output_parent_format = "%%Y/%%m/%%d/Batch_00"
+    output_folder_format = "Set_{sequence_index:04d}"
+    filename_prefix_format = "%%Y_%%m_%%d_Batch_00_Set_{sequence_index:04d}_Shot_{run_number:02d}_{script_basename}"
+
+Restart Runmanager to load the settings and select its default output folder.
+With ``MOT_Dataset.py`` selected, each five-entry ``submit_shots`` call that
+starts a new sequence gets its own Set folder and names its shots ``Shot_00``
+through ``Shot_04``. To begin another Batch, change the Batch label in both
+settings. Keep the Batch's ``.next_sequence_index`` file when resuming it.
 
 The shot queue
 --------------

@@ -22,10 +22,12 @@ import json
 import os
 import random
 import re
+import string
 import sys
 import threading
 import traceback
 import uuid
+from pathlib import Path
 
 import labscript_utils.h5_lock
 import h5py
@@ -47,8 +49,8 @@ process_tree = ProcessTree.instance()
 def next_sequence_index(shot_basedir, dt, increment=True):
     """Return the next sequence index in ``shot_basedir`` for the date of ``dt``.
 
-    ``shot_basedir`` is ``<experiment_shot_storage>/<script_basename>``. With
-    ``increment`` the index is claimed, by incrementing it atomically on disk, and
+    ``shot_basedir`` is the script's storage folder or its configured output parent.
+    With ``increment`` the index is claimed, by incrementing it atomically on disk, and
     must be claimed before it is used. Without it the result is indicative only, as
     other code may use the index at any time."""
     from labscript_utils.ls_zprocess import Lock
@@ -110,7 +112,7 @@ def new_sequence_details(
     sequence_index -1 and claims no index.
 
     With ``subdirectory_in_prefix=True`` the output directory is the script's storage
-    folder alone, and the subdirectory the folder format makes leads the filename
+    folder (or its configured output parent), and the folder format leads the filename
     prefix, so that make_run_files formats it with each shot's globals and never
     formats the folder."""
     if config is None:
@@ -124,6 +126,19 @@ def new_sequence_details(
     # With the UTC offset in force at that time, which a default sequence's midnight
     # may not share with now:
     now = now.astimezone()
+    parent_format = config.get('runmanager', 'output_parent_format', fallback='')
+    if parent_format:
+        parent = Path(
+            format_lookup_string(parent_format, {'script_basename': script_basename}, dt=now.date())
+        )
+        storage = Path(shot_basedir)
+        output_parent = storage / parent
+        if (
+            parent.anchor or '..' in parent.parts
+            or not output_parent.resolve().is_relative_to(storage.resolve())
+        ):
+            raise ValueError("The output parent must be inside the script's shot storage folder.")
+        shot_basedir = str(output_parent)
     if default:
         sequence_index = -1
     else:
@@ -132,9 +147,10 @@ def new_sequence_details(
 
     # Toplevel attributes to be saved to the shot files:
     sequence_date = now.strftime('%Y-%m-%d')
-    # The time with its UTC offset, so that a time in the hour that repeats as daylight
-    # saving time ends is unambiguous:
-    sequence_id = now.strftime('%Y%m%dT%H%M%S%z') + '_' + script_basename
+    # Keep the UTC offset through a clock change. Independent output parents
+    # can start with the same sequence index within one second.
+    id_format = '%Y%m%dT%H%M%S.%f%z' if parent_format else '%Y%m%dT%H%M%S%z'
+    sequence_id = now.strftime(id_format) + '_' + script_basename
 
     sequence_attrs = {
         'script_basename': script_basename,
@@ -165,7 +181,8 @@ def new_sequence_details(
         config, 'filename_prefix_format', '{sequence_timestamp}_{script_basename}', default
     )
     filename_prefix = format_lookup_string(
-        filename_prefix_format, context, dt=now, preserve_unresolved_roots=('globals',)
+        filename_prefix_format, context, dt=now,
+        preserve_unresolved_roots=('globals', 'run_number'),
     )
 
     if subdirectory_in_prefix:
@@ -191,8 +208,8 @@ def make_run_files(
     of this sequence to set on the file's top-level group. That function also returns
     sensible ``output_folder`` and ``filename_prefix``, which determine where the files
     go: ``output_folder`` is used as it is, and ``filename_prefix``, which may name
-    subdirectories, is formatted with each shot's globals, with the run number and
-    ``.h5`` appended.
+    subdirectories, is formatted with each shot's globals. The run number fills a
+    ``run_number`` field if present and otherwise goes at the end, before ``.h5``.
 
     ``shuffle`` randomises the order that the run files are generated in with respect
     to which element of ``shots`` they come from. Shuffled or not, what is yielded
@@ -269,21 +286,52 @@ def next_run_file(output_folder, filename_prefix, shot_globals, run_no=None, wid
 
     The file is ``filename_prefix``, formatted with the shot's globals, in
     ``output_folder``, numbered with the first run number from ``run_no`` whose
-    file does not exist and is not in ``taken``, zero-padded to ``width``
-    digits. With no ``run_no``, numbering starts after the highest run number in
-    the file's folder."""
-    basename = os.path.join(
-        output_folder, format_lookup_string(filename_prefix, {'globals': shot_globals})
-    )
-    if run_no is None:
-        # One listing of the folder, not a stat per number:
-        folder = os.path.dirname(basename)
-        names = os.listdir(folder) if os.path.isdir(folder) else []
-        ends = [os.path.splitext(name)[0].rpartition('_')[2] for name in names]
-        run_no = 1 + max((int(end) for end in ends if end.isdigit()), default=-1)
+    file does not exist and is not in ``taken``. A ``run_number`` field places and
+    formats the number. Otherwise it is appended with ``width`` digits. With no
+    ``run_no``, numbering starts after the highest run number in the file's folder."""
+    fields = [
+        (field, spec, conversion)
+        for _, field, spec, conversion in string.Formatter().parse(filename_prefix)
+        if field is not None
+    ]
+    if any(field == 'run_number' for field, _, _ in fields):
+        if len(fields) != 1:
+            raise ValueError('Use one run_number field in a path shared by the sequence.')
+        _, spec, conversion = fields[0]
+        if conversion or (spec and not re.fullmatch(r'(?:0[1-9][0-9]*)?d', spec)):
+            raise ValueError('Use a decimal run_number field, such as {run_number:02d}.')
+        folder_template, stem_template = os.path.split(filename_prefix)
+        if any(field for _, field, _, _ in string.Formatter().parse(folder_template)):
+            raise ValueError('Place the run_number field in the filename.')
+        folder = os.path.join(output_folder, folder_template.format())
+        stem_parts = list(string.Formatter().parse(stem_template))
+        index_part = next(i for i, (_, field, _, _) in enumerate(stem_parts) if field)
+        prefix = ''.join(part[0] for part in stem_parts[:index_part + 1])
+        if not prefix.strip('.'):
+            raise ValueError('Include fixed text before the run_number field in the filename.')
+        suffix = ''.join(part[0] for part in stem_parts[index_part + 1:])
+        basename = os.path.join(folder, prefix)
+        suffix_format = '{index:' + spec + '}' + suffix.replace('{', '{{').replace('}', '}}')
+        if run_no is None:
+            pattern = re.escape(prefix) + r'([0-9]+)' + re.escape(suffix) + r'\.h5'
+            pattern = re.compile(pattern, re.IGNORECASE if os.name == 'nt' else 0)
+            names = os.listdir(folder) if os.path.isdir(folder) else []
+            matches = (pattern.fullmatch(name) for name in names)
+            run_no = 1 + max((int(match[1]) for match in matches if match), default=-1)
+    else:
+        basename = os.path.join(
+            output_folder, format_lookup_string(filename_prefix, {'globals': shot_globals})
+        )
+        suffix_format = f'_{{index:0{width}d}}'
+        if run_no is None:
+            # Other shots of this sequence may use different globals in the prefix.
+            folder = os.path.dirname(basename)
+            names = os.listdir(folder) if os.path.isdir(folder) else []
+            ends = [os.path.splitext(name)[0].rpartition('_')[2] for name in names]
+            run_no = 1 + max((int(end) for end in ends if end.isdigit()), default=-1)
     while True:
         path, run_no = next_available_indexed_filepath(
-            basename + '.h5', f'_{{index:0{width}d}}', start=run_no, strip_suffix=False
+            basename + '.h5', suffix_format, start=run_no, strip_suffix=False
         )
         if os.path.abspath(path) not in taken:
             return path, run_no

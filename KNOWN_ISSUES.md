@@ -1,5 +1,6 @@
 # Known issues
 
+- On Windows, several analysis-submission tests in `tests/test_queueing.py` time out waiting for the marker shot, and `tests/test_send_to_runviewer.py` compares a normalized Windows path with `/tmp/a_shot.h5`. Both failures reproduce on `Development`.
 - `__main__.py`, `take_default_shot`: changing the selected script does not invalidate a previously prepared default, so a default compiled from the old script can still be offered (source review).
 - `__main__.py`, `prepare_queue_shot`: an explicitly empty globals snapshot is treated as absent and replaced by the current GUI selection at compilation (source review).
 - `compiler.py`, `get_queue_compile_globals`, and `group_manager.py`: a frozen queued global deleted from its source file is omitted because conversion iterates only current source records (source review).

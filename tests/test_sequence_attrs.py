@@ -146,8 +146,38 @@ class DefaultSequenceTests(unittest.TestCase):
                 )
                 self.assertEqual(shot.attrs['sequence_index'], -1)
 
+    def test_a_default_shot_recovers_a_run_number_before_the_script_name(self):
+        prefix = '{{batch}}_Shot_{run_number:02d}_{script_basename}_{{run_number}}'
+        self.default_shot(self.default_shot_app(filename_prefix_format=prefix))
+        restarted = self.default_shot(self.default_shot_app(filename_prefix_format=prefix))
+        self.assertEqual(
+            os.path.basename(restarted['path']), '{batch}_Shot_01_experiment_{run_number}.h5'
+        )
+
 
 class RunFilesTests(unittest.TestCase):
+    def test_a_filename_global_lookup_can_use_a_key_with_a_slash(self):
+        [path] = runmanager.make_run_files(
+            '.', None, [{'labels': {'a/b': 'experiment_{run_number}'}}], {},
+            '{globals[labels]["a/b"]}', create_files=False,
+        )
+        self.assertEqual(os.path.basename(path), 'experiment_{run_number}_0.h5')
+
+    def test_a_filename_with_an_explicit_number_refuses_per_shot_fields(self):
+        files = runmanager.make_run_files(
+            '.', None, [{'tag': '1'}], {}, '{globals[tag]}{run_number:02d}',
+            create_files=False,
+        )
+        with self.assertRaisesRegex(ValueError, 'path shared by the sequence'):
+            next(files)
+
+    def test_the_output_parent_cannot_leave_the_script_storage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = labconfig(directory, output_parent_format='../Batch_00')
+            with self.assertRaisesRegex(ValueError, 'inside the script'):
+                runmanager.new_sequence_details('experiment.py', config=config)
+            self.assertEqual(os.listdir(directory), ['labconfig.toml'])
+
     def test_n_runs_reaches_past_a_number_taken_by_a_file_already_there(self):
         directory = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, directory, True)
