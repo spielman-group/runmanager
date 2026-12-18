@@ -383,6 +383,7 @@ class FakeRunManager:
         # reports a bad labscript file with COMPILE_ERROR, or an exception for a
         # failure to get that far.
         self.compiles = compiles
+        self._default_shot_lock = threading.RLock()
         self.queue_controller = QueueController()
         self.queue_manager = QueueManager(
             self.queue_controller,
@@ -1385,7 +1386,10 @@ class CancelledShotTests(unittest.TestCase):
 
     def test_a_cancelled_shot_is_not_offered_and_goes_at_the_next_request(self):
         app, shot_id = self.queue_with_a_shot_at_blacs()
+        changes = []
+        app.queue_manager.queueChanged.connect(lambda: changes.append(True))
         app.queue_manager.delete_rows([shot_id])
+        self.assertEqual(changes, [True], 'cancelling the running row refreshes the queue')
 
         offered = app.queue_manager.offer_next()
 

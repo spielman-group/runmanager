@@ -1275,15 +1275,11 @@ class RunManager(LabscriptGuiApplication):
         # two started in the same second share an id: its newest shot's path,
         # attributes, next run number and name format. In memory, lost on restart.
         self.sequences = {}
-        # A default shot is produced off the request thread; these track the one
-        # being made and the one waiting to be handed over:
-        self._default_shot_lock = threading.Lock()
+        # Settings edits and handover both invalidate prepared default shots.
+        self._default_shot_lock = threading.RLock()
         self._default_shot_preparing = False
         self._default_shot_ready = None
-        # How many times the globals have changed, and how many there had been
-        # when the default shot now being made or waiting was started:
-        self.globals_changes = 0
-        self._default_shot_globals_changes = 0
+        self._default_shot_generation = 0
 
         splash.update_text('starting compiler subprocess')
         self.to_child, self.from_child, self.child = runmanager.start_compiler(
@@ -1662,7 +1658,10 @@ class RunManager(LabscriptGuiApplication):
 
     def on_queue_empty_policy_changed(self, index):
         empty_queue_policy = self.queue_empty_policy_combo.itemData(index)
-        self.queue_manager.set_empty_queue_policy(empty_queue_policy)
+        with self._default_shot_lock:
+            if empty_queue_policy != self.queue_controller.get_queue_state()['empty_queue_policy']:
+                self.queue_manager.set_empty_queue_policy(empty_queue_policy)
+                self.discard_default_shot()
 
     def on_queue_compile_mode_changed(self, index):
         compile_mode = self.queue_compile_mode_combo.itemData(index)
@@ -1768,7 +1767,11 @@ class RunManager(LabscriptGuiApplication):
     def on_default_labscript_file_text_changed(self, text):
         self.ui.toolButton_edit_default_labscript_file.setEnabled(bool(text))
         self.ui.lineEdit_default_labscript_file.setToolTip(text)
-        self.queue_manager.set_default_labscript_file(text)
+        path = os.path.abspath(text) if text else ''
+        with self._default_shot_lock:
+            if path != self.queue_controller.get_queue_state()['default_labscript_file']:
+                self.queue_manager.set_default_labscript_file(path)
+                self.discard_default_shot()
 
     def on_shot_output_folder_text_changed(self, text):
         if text == self.get_default_output_folder():
@@ -2643,7 +2646,7 @@ class RunManager(LabscriptGuiApplication):
         """Note that globals have changed, so that they are parsed again.
 
         Called by the window, a GroupTab and the server."""
-        self.globals_changes += 1
+        self.discard_default_shot()
         self.ui.pushButton_engage.setEnabled(False)
         self.preparse_globals_required.put(None)
 
@@ -3332,7 +3335,9 @@ class RunManager(LabscriptGuiApplication):
         if isinstance(queue_state, dict):
             # The queue's shots come back only when runmanager starts. A load
             # during a session applies the queue's settings and leaves its shots:
-            self.queue_manager.restore_save_data(queue_state, restore_rows=at_startup)
+            with self._default_shot_lock:
+                self.queue_manager.restore_save_data(queue_state, restore_rows=at_startup)
+                self.discard_default_shot()
             restored_queue_state = self.queue_controller.get_queue_state()
             if at_startup and restored_queue_state['n_items']:
                 # Restored rows that were not compiled yet are compiled ahead,
@@ -3655,12 +3660,9 @@ class RunManager(LabscriptGuiApplication):
             self.output_box.output(f'Couldn\'t submit shot to runviewer: {e!s}\n\n', red=True)
 
     def discard_default_shot(self):
-        """Drop a prepared default shot that is not going to be handed over.
-
-        That is when the queue has taken over, the empty-queue policy no longer
-        calls for one, or the globals have changed: its globals were read when it
-        was made, so BLACS must not get it as though they were current."""
+        """Discard a ready default shot and invalidate any preparation in progress."""
         with self._default_shot_lock:
+            self._default_shot_generation += 1
             row = self._default_shot_ready
             self._default_shot_ready = None
         if row is not None:
@@ -3669,35 +3671,28 @@ class RunManager(LabscriptGuiApplication):
     def take_default_shot(self, labscript_file):
         """A compiled default shot's queue row, or None while one is being produced.
 
-        At most one is produced at a time; a later request collects it once ready."""
-        # A default shot started before the latest change to the globals read
-        # the old ones. Drop it now if it is ready; one still compiling is
-        # dropped by the request that finds it ready:
-        if self._default_shot_globals_changes != self.globals_changes:
-            self.discard_default_shot()
-        with self._default_shot_lock:
-            row = self._default_shot_ready
-            if row is not None:
-                self._default_shot_ready = None
-                return row
-            if self._default_shot_preparing:
-                return None
-            self._default_shot_preparing = True
-            self._default_shot_globals_changes = self.globals_changes
-        send_to_runviewer = inmain(self.ui.checkBox_view_shots.isChecked)
+        Call with the default-shot lock held through handover to the queue."""
+        row = self._default_shot_ready
+        if row is not None:
+            self._default_shot_ready = None
+            return row
+        if self._default_shot_preparing:
+            return None
+        self._default_shot_preparing = True
         thread = threading.Thread(
             target=self.prepare_default_shot,
-            args=(labscript_file, send_to_runviewer),
+            args=(labscript_file, self._default_shot_generation),
             daemon=True,
         )
         thread.start()
         return None
 
-    def prepare_default_shot(self, labscript_file, send_to_runviewer):
+    def prepare_default_shot(self, labscript_file, generation):
         """Write and compile one default shot, and leave it ready to hand over."""
         row = None
         run_file = None
         try:
+            send_to_runviewer = inmain(self.ui.checkBox_view_shots.isChecked)
             active_groups = inmain(self.get_active_groups, interactive=False)
             _, runglobals = runmanager.get_queue_compile_globals(
                 active_groups, default_globals=True
@@ -3727,13 +3722,15 @@ class RunManager(LabscriptGuiApplication):
                 'sequence_attrs': sequence_attrs,
                 'run_no': default_index,
                 'n_runs': default_index + 1,
-                'send_to_runviewer': send_to_runviewer,
+                'send_to_runviewer': False,
             }
             if not self.queue_manager.compile_shot(shot, default_globals=True)[0]:
                 raise RuntimeError(
                     f'Compilation failed for {os.path.basename(run_file)}'
                 )
-            row = dict(shot, compiled=True, default_shot=True)
+            row = dict(
+                shot, compiled=True, default_shot=True, send_to_runviewer=send_to_runviewer
+            )
         except Exception as e:
             self.output_box.output(
                 f'Could not produce a default shot: {e}\n', red=True
@@ -3741,9 +3738,19 @@ class RunManager(LabscriptGuiApplication):
             if run_file is not None:
                 self.queue_manager.delete_shot_files([run_file])
         finally:
+            stale_path = None
             with self._default_shot_lock:
-                self._default_shot_ready = row
-                self._default_shot_preparing = False
+                if row is not None and generation != self._default_shot_generation:
+                    stale_path = row['path']
+                else:
+                    self._default_shot_ready = row
+                    self._default_shot_preparing = False
+            if stale_path is not None:
+                try:
+                    self.queue_manager.delete_shot_files([stale_path])
+                finally:
+                    with self._default_shot_lock:
+                        self._default_shot_preparing = False
 
     def queue_exchange(self, outcome=None, request_shot=True):
         """Apply BLACS's outcome for the shot it was offered, then offer one.
@@ -3841,34 +3848,40 @@ class RunManager(LabscriptGuiApplication):
                 return dict(no_shot, state=PROVIDER_PENDING)
             queue_state = self.queue_controller.get_queue_state()
             labscript_file = queue_state['default_labscript_file']
-            # No default shot when the policy does not ask for one, there is no
-            # labscript file, or the queue is not empty after all: it can gain work
-            # since the offer attempt above, which a default shot would queue behind.
             if (
                 queue_state['empty_queue_policy'] != EMPTY_QUEUE_DEFAULT_LABSCRIPT
                 or not labscript_file
                 or queue_state['n_items']
             ):
                 self.discard_default_shot()
-                # The queue is empty between batches; the anchor stands.
                 return no_shot
-            if not os.path.isfile(labscript_file):
-                raise RuntimeError(
-                    f'Default-shot labscript file does not exist: {labscript_file}'
-                )
-            # Producing a default shot evaluates the globals, writes the shot file and
-            # compiles it, so it happens off this thread, as a queued shot's compile
-            # does, to not hold up the server or finish into a client that left.
-            row = self.take_default_shot(labscript_file)
-            if row is None:
-                return no_shot
-            # It joins the queue as an ordinary row and is offered like one, so the
-            # queue's own rules show, retry, delete and analyse it, and a red one
-            # at the head stops a second being made.
-            self.queue_manager.enqueue([row])
-            item = self.queue_manager.offer_next()
+            # A shared-drive check can block. Recheck the settings before
+            # choosing and offering a default atomically with those settings.
+            file_exists = os.path.isfile(labscript_file)
+            with self._default_shot_lock:
+                queue_state = self.queue_controller.get_queue_state()
+                if (
+                    queue_state['default_labscript_file'] != labscript_file
+                    or queue_state['empty_queue_policy'] != EMPTY_QUEUE_DEFAULT_LABSCRIPT
+                    or queue_state['paused']
+                    or queue_state['n_items']
+                ):
+                    return no_shot
+                if file_exists:
+                    row = self.take_default_shot(labscript_file)
+                    if row is None:
+                        return no_shot
+                    item = self.queue_controller.offer_next(default_shot=row)
+            if not file_exists:
+                self.discard_default_shot()
+                raise RuntimeError(f'Default-shot labscript file does not exist: {labscript_file}')
             if item is None:
+                self.queue_manager.delete_shot_files([row['path']])
                 return no_shot
+            self.queue_manager.queueChanged.emit()
+            # A compiled default is previewed only once it has been offered.
+            if item['default_shot'] and item['send_to_runviewer']:
+                inthread(self.queue_manager.send_to_runviewer_callback, item['path'])
         else:
             # The queue has taken over, so any default shot prepared while it
             # was empty is now out of date:
@@ -4340,6 +4353,35 @@ class RunmanagerServer(ZMQServer):
         labscript_file = os.path.abspath(value)
         self.app.ui.lineEdit_labscript_file.setText(labscript_file)
 
+    def handle_get_default_labscript_file(self) -> str:
+        """Return the default-shot script's absolute path, or an empty string."""
+        return self.app.queue_controller.get_queue_state()['default_labscript_file']
+
+    @inmain_decorator()
+    def handle_set_default_labscript_file(self, value: str) -> str:
+        """Set the default-shot script to an existing file on the Runmanager host
+        and return its absolute path. A blank string clears the selection."""
+        value = self._coerce_remote_text(value, 'Default labscript file')
+        path = os.path.abspath(os.path.expanduser(value)) if value.strip() else ''
+        if path and not os.path.isfile(path):
+            raise FileNotFoundError(f'Default-shot labscript file does not exist: {path}')
+        self.app.ui.lineEdit_default_labscript_file.setText(path)
+        return self.handle_get_default_labscript_file()
+
+    def handle_get_empty_queue_policy(self) -> str:
+        """Return 'nothing' for Send nothing or 'default_labscript' for Send default shot."""
+        return self.app.queue_controller.get_queue_state()['empty_queue_policy']
+
+    @inmain_decorator()
+    def handle_set_empty_queue_policy(self, value: str) -> str:
+        """Set and return the empty-queue policy. Use 'nothing' or 'default_labscript'."""
+        value = self._coerce_remote_text(value, 'Empty queue policy')
+        index = self.app.queue_empty_policy_combo.findData(value)
+        if index < 0:
+            raise ValueError(f'Invalid empty queue policy: {value!r}')
+        self.app.queue_empty_policy_combo.setCurrentIndex(index)
+        return self.handle_get_empty_queue_policy()
+
     @inmain_decorator()
     def handle_get_shot_output_folder(self):
         """The folder new shot files are written to."""
@@ -4461,6 +4503,23 @@ class RunmanagerServer(ZMQServer):
         """The shots in the queue, front first, each as shot_status records it."""
         # The queue controller is safe to ask from any thread.
         return self.app.queue_controller.get_queue()
+
+    @inmain_decorator()
+    def handle_delete_shots(self, shot_ids: str | list[str]) -> list[str]:
+        """Delete queue entries and their files by exact shot ID or list of IDs.
+        Stale IDs are ignored. A running shot is cancelled without interrupting
+        BLACS, and its file is kept until BLACS releases it. Returns the paths
+        of rows removed immediately. Use shot_status to read back cancellations.
+        """
+        if isinstance(shot_ids, str):
+            shot_ids = [shot_ids]
+        if not isinstance(shot_ids, list) or not all(
+            isinstance(shot_id, str) for shot_id in shot_ids
+        ):
+            raise TypeError('shot_ids must be a shot ID string or a list of strings.')
+        if any(not shot_id.strip() for shot_id in shot_ids):
+            raise ValueError('Shot IDs must not be blank.')
+        return self.app.queue_manager.delete_rows(shot_ids)
 
     def handle_test_compile(self):
         """Compile the first shot Engage would make into a scratch file, queueing

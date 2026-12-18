@@ -683,7 +683,7 @@ class QueueController:
             self._leave(item, 'Cancelled; released when BLACS asked for more work.')
             return [item['path']]
 
-    def offer_next(self):
+    def offer_next(self, *, default_shot=None):
         """Offer the shot at the head of the queue if it is ready to hand over.
 
         A lazy shot not yet compiled stays in the queue, so that it is neither lost nor
@@ -691,7 +691,8 @@ class QueueController:
         too, marked running. A failed row is offered again as well as a waiting one,
         which is the retry; a rejected row is held at the head until it is deleted or
         runmanager is restarted. A cancelled head is removed before this is called.
-        Returns a copy of the offered record, or None.
+        A prepared default shot is inserted and offered only if the queue is
+        still empty and running. Returns a copy of the offered record, or None.
 
         A row already marked running is offered again too, so that a lost reply cannot
         strand the queue behind it. BLACS is sequential and asks for a shot only when
@@ -707,6 +708,10 @@ class QueueController:
         runmanager would be handed the row the first is still executing. Running means
         offered and not yet reported on, not that the shot is on the hardware."""
         with self._lock:
+            if default_shot is not None:
+                if self._items or self.paused:
+                    return None
+                self._items.append(self._normalise_item(default_shot))
             if not self._items or not self._items[0]['compiled']:
                 return None
             item = self._items[0]
@@ -1064,7 +1069,10 @@ class QueueManager(QtCore.QObject):
         return removed_paths
 
     def delete_rows(self, shot_ids):
-        return self._remove_from_queue(*self.controller.delete_rows(list(shot_ids)))
+        removed_paths, cancelled = self.controller.delete_rows(list(shot_ids))
+        if cancelled and not removed_paths:
+            self.queueChanged.emit()
+        return self._remove_from_queue(removed_paths, cancelled)
 
     def clear(self):
         return self._remove_from_queue(*self.controller.clear())

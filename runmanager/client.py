@@ -557,6 +557,30 @@ class RunmanagerClient(ZMQClient):
         """Set the current experiment script"""
         return self.request('set_labscript_file', value)
 
+    def get_default_labscript_file(self) -> str:
+        """Return the absolute path for default shots, or an empty string."""
+        return self.request('get_default_labscript_file')
+
+    def set_default_labscript_file(self, value: str) -> str:
+        """Set the default-shot script and return its absolute path.
+
+        The file must exist on the Runmanager host. A blank string clears the
+        selection and returns an empty string.
+        """
+        return self.request('set_default_labscript_file', value)
+
+    def get_empty_queue_policy(self) -> str:
+        """Return ``'nothing'`` or ``'default_labscript'``."""
+        return self.request('get_empty_queue_policy')
+
+    def set_empty_queue_policy(self, value: str) -> str:
+        """Set and return the empty-queue policy.
+
+        Use ``'nothing'`` for Send nothing or ``'default_labscript'`` for
+        Send default shot. Any other string raises ValueError.
+        """
+        return self.request('set_empty_queue_policy', value)
+
     def get_shot_output_folder(self):
         """Get the current shot output folder"""
         return self.request('get_shot_output_folder')
@@ -772,6 +796,17 @@ class RunmanagerClient(ZMQClient):
             queue order.
         """
         return self.request('get_queue')
+
+    def delete_shots(self, shot_ids: str | list[str]) -> list[str]:
+        """Delete queued shots by one exact ID or a list of IDs, as the GUI does.
+
+        Returns the paths of rows removed, in queue order. IDs outside the live
+        queue have no effect. A running shot is marked cancelled and is never
+        reoffered. Its file stays until BLACS releases it. Use
+        :meth:`shot_status` to read back a cancellation. Invalid input is refused
+        before any row changes.
+        """
+        return self.request('delete_shots', shot_ids)
 
     def test_compile(self):
         """Compile the first shot of the window's globals, and queue nothing.

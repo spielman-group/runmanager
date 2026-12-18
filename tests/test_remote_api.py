@@ -788,6 +788,72 @@ class ShotStatusTests(RemoteCommandTestCase):
                     ('blocked', False) if holds_up else ('queued', True),
                 )
 
+    def test_delete_shots_removes_exact_ids_and_ignores_stale_ids(self):
+        for shot_id in ('failed', 'waiting-a', 'waiting-b', 'keep'):
+            self.enqueue(shot_id)
+        paths = {
+            shot['shot_id']: shot['path'] for shot in self.request(self.client.get_queue)
+        }
+        for path in paths.values():
+            open(path, 'w').close()
+        manager = self.app.queue_manager
+        manager.offer_next()
+        manager.shot_finished('failed', 'failed', 'Could not arm.')
+
+        commands = self.request(self.client.request, 'describe')['commands']
+        self.assertIn('delete_shots', commands)
+        self.assertEqual(
+            self.request(self.client.request, 'delete_shots', shot_ids='failed'),
+            [paths['failed']],
+        )
+        self.assertFalse(os.path.exists(paths['failed']))
+        self.assertEqual(
+            self.request(
+                self.client.delete_shots, ['waiting-b', 'failed', 'waiting-a', 'waiting-b']
+            ),
+            [paths['waiting-a'], paths['waiting-b']],
+        )
+        self.assertEqual(
+            [shot['shot_id'] for shot in self.request(self.client.get_queue)], ['keep']
+        )
+        self.assertTrue(os.path.exists(paths['keep']))
+        self.assertFalse(os.path.exists(paths['waiting-a']))
+        self.assertFalse(os.path.exists(paths['waiting-b']))
+        self.assertEqual(self.request(self.client.delete_shots, 'unknown'), [])
+        self.assertEqual(self.request(self.client.delete_shots, []), [])
+
+    def test_delete_shots_refuses_an_invalid_batch_without_removing_any_row(self):
+        self.enqueue('waiting')
+        for value, error in (
+            (None, TypeError),
+            ({'waiting': True}, TypeError),
+            (['waiting', 1], TypeError),
+            (['waiting', ' '], ValueError),
+        ):
+            with self.subTest(value=value), self.assertRaises(error):
+                self.request(self.client.delete_shots, value)
+
+        self.assertEqual(
+            [shot['shot_id'] for shot in self.request(self.client.get_queue)], ['waiting']
+        )
+
+    def test_delete_shots_cancels_a_running_row_until_blacs_releases_it(self):
+        self.enqueue('running')
+        self.enqueue('next')
+        manager = self.app.queue_manager
+        offered = manager.offer_next()
+        path = offered['path']
+        open(path, 'w').close()
+
+        self.assertEqual(self.request(self.client.delete_shots, 'running'), [])
+        status = self.request(self.client.shot_status, ['running'])['running']
+        self.assertEqual((status['queue'], status['blacs']), ('queued', 'cancelled'))
+        self.assertEqual(self.request(self.client.delete_shots, 'running'), [])
+        self.assertTrue(os.path.exists(path))
+
+        self.assertEqual(manager.offer_next()['shot_id'], 'next')
+        self.assertFalse(os.path.exists(path))
+
     def test_a_completed_shots_lyse_outcome_is_recorded_whenever_it_arrives(self):
         # queue_exchange hands the file to lyse before the row is retired, so
         # the outcome can arrive either side of the shot leaving the queue.
@@ -1677,7 +1743,9 @@ def groups_window(paths):
     app = RunManager.__new__(RunManager)
     app.ui = load_main_ui()
     app.currently_open_groups = {}
-    app.globals_changes = 0
+    app._default_shot_lock = threading.RLock()
+    app._default_shot_generation = 0
+    app._default_shot_ready = None
     app.preparse_globals_required = queue.Queue()
     app.on_groups_model_active_changed_recursion_depth = 0
     app.queue_manager = FakeApp().queue_manager
@@ -1695,6 +1763,122 @@ def groups_window(paths):
 
     app.wait_until_preparse_complete = wait_until_preparse_complete
     return app
+
+
+class DefaultShotControlsTests(RemoteCommandTestCase):
+    def make_app(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = directory.name
+        app = groups_window([])
+        app.queue_controller = app.queue_manager.controller
+        app.setup_queue_tab()
+        app.exp_config = labconfig(self.directory)
+        app.sequences = {}
+        app._default_shot_preparing = False
+        app.output_box = types.SimpleNamespace(output=lambda *args, **kwargs: None)
+        app.queue_manager.prepare_run_file_callback = app.prepare_queue_shot
+        app.ui.lineEdit_default_labscript_file.textChanged.connect(
+            app.on_default_labscript_file_text_changed
+        )
+        app.queue_empty_policy_combo.currentIndexChanged.connect(app.on_queue_empty_policy_changed)
+        return app
+
+    def test_default_shot_commands_sync_with_the_queue_tab_and_validate(self):
+        script = os.path.join(self.directory, 'default.py')
+        open(script, 'w').close()
+        commands = self.request(self.client.request, 'describe')['commands']
+        self.assertTrue({
+            'get_default_labscript_file', 'set_default_labscript_file',
+            'get_empty_queue_policy', 'set_empty_queue_policy',
+        }.issubset(commands))
+        self.assertEqual(self.request(self.client.set_default_labscript_file, script), script)
+        widget = self.app.ui.lineEdit_default_labscript_file
+        self.assertEqual(widget.text(), script)
+        self.assertEqual(self.request(self.client.set_empty_queue_policy, 'default_labscript'),
+                         'default_labscript')
+        combo = self.app.queue_empty_policy_combo
+        self.assertEqual(combo.currentText(), 'Send default shot')
+
+        with self.assertRaises(FileNotFoundError):
+            self.request(
+                self.client.set_default_labscript_file, os.path.join(self.directory, 'missing.py')
+            )
+        with self.assertRaises(ValueError):
+            self.request(self.client.set_empty_queue_policy, 'invalid')
+        self.assertEqual(self.request(self.client.get_default_labscript_file), script)
+        self.assertEqual(self.request(self.client.get_empty_queue_policy), 'default_labscript')
+
+        combo.setCurrentIndex(combo.findData('nothing'))
+        widget.clear()
+        self.assertEqual(self.request(self.client.get_empty_queue_policy), 'nothing')
+        self.assertEqual(self.request(self.client.get_default_labscript_file), '')
+        self.request(self.client.set_default_labscript_file, script)
+        self.assertEqual(self.request(self.client.set_default_labscript_file, ''), '')
+        self.assertEqual(widget.text(), '')
+        self.request(self.client.set_empty_queue_policy, 'default_labscript')
+        self.assertEqual(self.request(self.client.queue_exchange)['state'], 'none')
+
+    def test_setting_changes_discard_default_shots_even_during_compilation(self):
+        a, b = (os.path.join(self.directory, f'{name}.py') for name in ('a', 'b'))
+        for script in (a, b):
+            open(script, 'w').close()
+        self.request(self.client.set_default_labscript_file, a)
+        self.request(self.client.set_empty_queue_policy, 'default_labscript')
+        started = queue.Queue()
+        previewed = queue.Queue()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def compile_shot(labscript_file, path):
+            started.put(path)
+            return release.wait(10), ''
+
+        self.app.queue_manager.compile_run_file_callback = compile_shot
+        self.app.queue_manager.send_to_runviewer_callback = previewed.put
+        self.app.ui.checkBox_view_shots.setChecked(True)
+        changes = (
+            (self.client.set_default_labscript_file, b, a),
+            (self.client.set_empty_queue_policy, 'nothing', 'default_labscript'),
+        )
+        for setter, changed, restored in changes:
+            with self.subTest(setting=setter.__name__):
+                release.clear()
+                self.assertEqual(self.request(self.client.queue_exchange)['state'], 'none')
+                wait_for(lambda: not started.empty())
+                old_path = started.get_nowait()
+                self.request(setter, changed)
+                self.request(setter, restored)
+                release.set()
+                wait_for(lambda: not self.app._default_shot_preparing)
+                self.assertFalse(os.path.exists(old_path))
+
+        self.request(self.client.queue_exchange)
+        wait_for(lambda: self.app._default_shot_ready is not None)
+        ready_path = started.get_nowait()
+        self.request(self.client.set_default_labscript_file, b)
+        self.assertFalse(os.path.exists(ready_path))
+        self.assertTrue(previewed.empty())
+        self.assertEqual(self.request(self.client.queue_exchange)['state'], 'none')
+        wait_for(lambda: self.app._default_shot_ready is not None)
+
+        def refresh_queue():
+            acquired = self.app._default_shot_lock.acquire(blocking=False)
+            refreshes.append(acquired)
+            if acquired:
+                self.app._default_shot_lock.release()
+            self.app.refresh_queue_tab()
+
+        refreshes = []
+        self.app.queue_manager.queueChanged.connect(
+            lambda: inmain(refresh_queue), Qt.ConnectionType.DirectConnection
+        )
+        offered = self.request(self.client.queue_exchange)
+        self.assertEqual(refreshes, [True])
+        with h5py.File(offered['path'], 'r') as shot:
+            self.assertEqual(shot.attrs['script_basename'], 'b')
+        wait_for(lambda: not previewed.empty())
+        self.assertEqual(previewed.get_nowait(), offered['path'])
 
 
 class WindowFieldTests(RemoteCommandTestCase):

@@ -76,7 +76,7 @@ class DefaultSequenceTests(unittest.TestCase):
         app._default_shot_ready = None
         app._default_shot_preparing = True
         with self.at(hour):
-            app.prepare_default_shot(self.labscript_file, False)
+            app.prepare_default_shot(self.labscript_file, app._default_shot_generation)
         self.assertIsNotNone(app._default_shot_ready, app.said)
         return app._default_shot_ready
 
@@ -86,7 +86,11 @@ class DefaultSequenceTests(unittest.TestCase):
         app.exp_config = labconfig(self.directory, **runmanager_settings)
         app.sequences = {}
         app.said = []
-        app._default_shot_lock = threading.Lock()
+        app._default_shot_lock = threading.RLock()
+        app._default_shot_generation = 0
+        app.ui = types.SimpleNamespace(
+            checkBox_view_shots=types.SimpleNamespace(isChecked=lambda: False)
+        )
         app.get_active_groups = lambda interactive=True: {'group': self.globals_file}
         app.output_box = types.SimpleNamespace(
             output=lambda text, red=False: app.said.append(text)

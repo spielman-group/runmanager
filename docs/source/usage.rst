@@ -546,6 +546,13 @@ failed or rejected row removes it. Deleting an unsent row discards it.
 Both *Empty queue, then add shots…* submission modes preserve every row already
 sent to BLACS, including failed or rejected rows.
 
+``RunmanagerClient.delete_shots(shot_ids)`` applies the same rules as selecting
+rows and pressing Delete. Pass a single exact ``shot_id`` or a list of IDs
+from ``get_queue()`` or a submission receipt. IDs that have already left
+the queue are ignored. The call returns the paths of rows removed immediately.
+Use ``shot_status()`` to read back a running shot marked cancelled. The
+experiment Agent can discover and call ``delete_shots`` through Runmanager.
+
 *Pause queue* stops this runmanager offering shots, including default shots. It
 does not stop BLACS: the shot already under way finishes normally, and BLACS
 goes on running its own local override shot meanwhile. It is saved and restored
@@ -594,6 +601,22 @@ When the queue is empty, runmanager can supply a *default shot*: a single shot
 built from the default values of the active globals, ignoring any scans. This
 is selected with the queue tab's *When queue is empty* setting, and the
 labscript file it compiles is named in the *Default shot* field.
+
+The remote client and the experiment Agent expose the same settings.
+``get_default_labscript_file()`` reads the selected path, and
+``set_default_labscript_file(value)`` selects a file that exists on the
+Runmanager host. It returns the absolute path. Pass an empty string to clear
+the selection. A missing file is rejected and leaves the selection in place.
+``get_empty_queue_policy()`` reads the current policy, and
+``set_empty_queue_policy(value)`` sets and returns it. Use ``"nothing"`` for
+*Send nothing* and ``"default_labscript"`` for *Send default shot*. An
+unrecognized policy is rejected.
+
+Setting the policy to *Send default shot* without a selected file yields no
+shot. Changing either setting discards a prepared default shot and any result
+still compiling. Shots already handed to BLACS follow the usual queue rules.
+When Runviewer is enabled, the default shot is previewed at handover. Both
+settings are included when the Runmanager configuration is saved.
 
 A default shot appears as an ordinary queue row. It gets a stable identifier of
 its own, occupies the reserved first row while BLACS runs it, and goes red with
