@@ -17,12 +17,13 @@ import tempfile
 import threading
 import types
 import unittest
+from pathlib import Path
 
 from qtutils.qt.QtGui import QStandardItemModel
 from qtutils.qt.QtWidgets import QApplication
 
 # fixtures stubs the splash and does the guarded import of the application.
-from fixtures import RunManager, load_main_ui
+from fixtures import DATASET_NAMING, RunManager, labconfig, load_main_ui
 from runmanager.queueing import EMPTY_QUEUE_DEFAULT_LABSCRIPT, QueueController, QueueManager
 
 _qapplication = None
@@ -67,7 +68,10 @@ class QueueInConfigurationTests(unittest.TestCase):
         app.ui.lineEdit_default_labscript_file.textChanged.connect(
             app.on_default_labscript_file_text_changed
         )
-        app.queue_manager.enqueue([{'path': shot, 'compiled': True} for shot in shots])
+        app.queue_manager.enqueue([
+            shot if isinstance(shot, dict) else {'path': shot, 'compiled': True}
+            for shot in shots
+        ])
         return app
 
     def test_queued_shots_return_only_at_startup_but_queue_settings_load_every_time(self):
@@ -94,3 +98,57 @@ class QueueInConfigurationTests(unittest.TestCase):
         self.assertEqual(running.ui.lineEdit_default_labscript_file.text(), script)
         self.assertEqual(state['empty_queue_policy'], EMPTY_QUEUE_DEFAULT_LABSCRIPT)
         self.assertEqual(running.queue_empty_policy_combo.currentData(), state['empty_queue_policy'])
+
+    def test_profile_and_batch_restore_together_with_original_queue_naming(self):
+        script = Path(self.directory, 'experiment.py')
+        script.touch()
+        parent = Path(self.directory, 'experiment', '2026', '04', '21', 'Batch_02')
+        prefix = os.path.join('Set_0000', 'Dataset_Shot_{run_number:02d}_experiment')
+        shot = {
+            'path': str(parent / 'Set_0000' / 'Dataset_Shot_00_experiment.h5'),
+            'compiled': True,
+            'run_no': 0,
+            'sequence_attrs': {
+                'script_basename': 'experiment',
+                'sequence_index': 0,
+                'sequence_id': 'older-sequence',
+                'shot_naming_profile': 'Dataset',
+                'batch_index': 2,
+            },
+            'name_format': (str(parent), prefix),
+        }
+
+        def configure_naming(app):
+            app.exp_config = labconfig(self.directory, naming_profiles={'Dataset': DATASET_NAMING})
+            app.output_box = types.SimpleNamespace(output=lambda *args, **kwargs: None)
+            app.previous_default_output_folder = ''
+            app.n_shots = 5
+            app.sequences = {}
+            app.setup_shot_naming()
+            app.ui.combo_shot_naming.currentTextChanged.connect(app.on_shot_naming_changed)
+            app.ui.spin_naming_batch.valueChanged.connect(app.on_shot_naming_changed)
+            app.ui.lineEdit_labscript_file.textChanged.connect(app.on_labscript_file_text_changed)
+            app.ui.lineEdit_shot_output_folder.textChanged.connect(app.on_shot_output_folder_text_changed)
+
+        closing = self.session(shot)
+        configure_naming(closing)
+        closing.ui.lineEdit_labscript_file.setText(str(script))
+        closing.ui.combo_shot_naming.setCurrentText('dataset')
+        closing.ui.spin_naming_batch.setValue(7)
+        path = os.path.join(self.directory, 'runmanager.toml')
+        closing.save_configuration(path)
+
+        starting = self.session()
+        configure_naming(starting)
+        starting.load_configuration(path, at_startup=True)
+        self.assertEqual(starting.resolve_shot_naming(), ('dataset', 7))
+        self.assertEqual(starting.ui.spin_naming_batch.value(), 7)
+        self.assertIn(os.path.join('Batch_07', 'Set_0000'), starting.preview_shot_naming())
+        self.assertEqual(starting.queue_controller.get_queue_paths(), [shot['path']])
+        restored = starting.sequences[('older-sequence', 0)]
+        self.assertEqual(restored[:3], (shot['path'], shot['sequence_attrs'], 1))
+        self.assertEqual(tuple(restored[3]), shot['name_format'])
+        [appended] = starting.reindex_run_file_infos(
+            [{'shot_globals': {}}], restored[0], index_start=restored[2], name_format=restored[3]
+        )
+        self.assertEqual(appended['path'], shot['path'].replace('_Shot_00_', '_Shot_01_'))

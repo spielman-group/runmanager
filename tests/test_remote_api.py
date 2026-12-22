@@ -31,6 +31,7 @@ import threading
 import time
 import types
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import labscript_utils.h5_lock, h5py
@@ -53,6 +54,7 @@ from runmanager.client import (
 # application, once, for every test module. Importing
 # runmanager.__main__ here instead would show the startup banner.
 from fixtures import (
+    DATASET_NAMING,
     GroupTab,
     RunManager,
     RunmanagerServer,
@@ -166,6 +168,12 @@ class SubmittingApp:
     add_item_to_axes_model = RunManager.add_item_to_axes_model
     update_axes_indentation = RunManager.update_axes_indentation
     update_axes_tab = RunManager.update_axes_tab
+    resolve_shot_naming = RunManager.resolve_shot_naming
+    preview_shot_naming = RunManager.preview_shot_naming
+    shot_naming_profile = 'Standard'
+    shot_naming_batch_index = 0
+    shot_naming_profiles = {'Standard': False}
+    non_default_folder = True
 
     def __init__(self, directory):
         self.directory = directory
@@ -419,6 +427,80 @@ class SubmitShotsTests(RemoteCommandTestCase):
         self.assertEqual(replacement['run_no'], 1)
         self.assertTrue(os.path.exists(first['path']))
 
+    def test_explicit_batches_claim_independent_sets_and_preserve_queued_names(self):
+        self.app.labscript_file = os.path.join(self.directory, 'MOT_Dataset.py')
+        self.app.exp_config = labconfig(self.directory, naming_profiles={'Dataset': DATASET_NAMING})
+        self.app.shot_naming_profiles = {'Standard': False, 'dataset': True}
+        self.app.queue_compile_mode_combo.currentData = lambda: COMPILE_MODE_LAZY
+        now = datetime.datetime(2026, 4, 21, 14, 7, 58)
+        clock = types.SimpleNamespace(datetime=types.SimpleNamespace(now=lambda: now))
+        with mock.patch.object(runmanager.compiler, 'datetime', clock):
+            receipts = []
+            for batch, set_number in ((8, 0), (9, 0), (8, 1)):
+                shots = self.submit(
+                    *({'x': shot} for shot in range(5)),
+                    naming_profile='Dataset', batch_index=batch,
+                )
+                receipts.append(shots)
+                parent = os.path.join(self.directory, 'MOT_Dataset', '2026', '04', '21')
+                folder = os.path.join(parent, f'Batch_{batch:02d}', f'Set_{set_number:04d}')
+                for shot_number, shot in enumerate(shots):
+                    stem = f'2026_04_21_Batch_{batch:02d}_Set_{set_number:04d}_Shot_{shot_number:02d}'
+                    self.assertEqual(shot['path'], os.path.join(folder, stem + '_MOT_Dataset.h5'))
+                    self.assertEqual(shot['run_number'], shot_number)
+                now += datetime.timedelta(microseconds=1)
+        first = receipts[0][0]
+        self.assertEqual(len({batch[0]['sequence_id'] for batch in receipts}), 3)
+        self.assertEqual(self.app.shot_naming_profile, 'Standard')
+        self.assertEqual(self.app.shot_naming_batch_index, 0)
+        self.assertIn(first['path'], self.app.queue_controller.get_queue_paths())
+        with self.assertRaisesRegex(ValueError, 'original shot naming'):
+            self.submit({'x': 6}, sequence_id=first['sequence_id'], naming_profile='Standard')
+        [appended] = self.submit(
+            {'x': 6}, sequence_id=first['sequence_id'], sequence_index=first['sequence_index'],
+        )
+        self.assertEqual(appended['path'], first['path'].replace('_Shot_00_', '_Shot_05_'))
+
+        parent = Path(self.directory, 'MOT_Dataset', '2026', '04', '21', 'Batch_10', 'Set_0000')
+        parent.mkdir(parents=True)
+        original = parent / '2026_04_21_Batch_10_Set_0000_Shot_00_MOT_Dataset.h5'
+        original.write_bytes(b'existing shot')
+        with mock.patch.object(runmanager.compiler, 'datetime', clock):
+            [engaged] = self.request(
+                self.client.engage, naming_profile='Dataset', batch_index=10,
+            )
+        self.assertEqual(engaged['path'], str(original).replace('_Shot_00_', '_Shot_01_'))
+        self.assertEqual(original.read_bytes(), b'existing shot')
+
+    def test_invalid_explicit_naming_leaves_globals_and_queue_as_they_were(self):
+        before = self.expressions()
+        with self.assertRaisesRegex(ValueError, 'Unknown shot naming profile'):
+            self.submit({'x': 10}, naming_profile='Missing')
+        with self.assertRaisesRegex(ValueError, 'does not use a batch index'):
+            self.submit({'x': 10}, naming_profile='Standard', batch_index=7)
+        self.app.exp_config = labconfig(
+            self.directory, naming_profiles={'out of bounds': {'output_folder_format': '../elsewhere'}},
+        )
+        self.app.shot_naming_profiles = {'Standard': False, 'out of bounds': False}
+        with self.assertRaisesRegex(ValueError, 'inside its output parent'):
+            self.submit({'x': 10}, naming_profile='out of bounds')
+        self.assertEqual(self.expressions(), before)
+        self.assertEqual(self.app.queue_controller.get_queue_paths(), [self.anchor])
+        self.assertFalse(os.path.exists(os.path.join(self.directory, 'experiment')))
+
+    def test_manual_folder_and_same_timestamp_do_not_reuse_a_waiting_filename(self):
+        self.app.queue_compile_mode_combo.currentData = lambda: COMPILE_MODE_LAZY
+        now = datetime.datetime(2026, 4, 21, 14, 7, 58)
+        clock = types.SimpleNamespace(datetime=types.SimpleNamespace(now=lambda: now))
+        with mock.patch.object(runmanager.compiler, 'datetime', clock):
+            [first] = self.submit({'x': 1})
+            [second] = self.submit({'x': 2})
+        self.assertEqual(first['run_number'], 0)
+        self.assertEqual(second['run_number'], 1)
+        self.assertEqual(os.path.dirname(first['path']), self.directory)
+        self.assertEqual(os.path.dirname(second['path']), self.directory)
+        self.assertNotEqual(first['path'], second['path'])
+
     def test_a_batch_of_no_entries_submits_nothing_and_says_so(self):
         # A caller that generated no entries this round has asked for
         # nothing, which is not the same as asking wrongly. Nothing is made,
@@ -443,6 +525,7 @@ class SubmitShotsTests(RemoteCommandTestCase):
 
     def test_an_engage_joins_an_earlier_sequence_it_names(self):
         # An Engage after it starts the sequence a last-sequence Engage would join:
+        self.app.previous_default_output_folder = self.directory
         first = self.request(self.client.engage)
         self.request(self.client.engage)
 
@@ -461,6 +544,7 @@ class SubmitShotsTests(RemoteCommandTestCase):
     def test_a_session_joins_its_own_sequence_when_another_shares_its_id(self):
         # A sequence_id is a timestamp to the second, so an operator's Engage
         # in the same second as a session's first batch has the same one.
+        self.app.previous_default_output_folder = self.directory
         clock = types.SimpleNamespace(
             datetime=types.SimpleNamespace(now=lambda: datetime.datetime(2026, 9, 24, 12))
         )
@@ -1763,6 +1847,52 @@ def groups_window(paths):
 
     app.wait_until_preparse_complete = wait_until_preparse_complete
     return app
+
+
+class ShotNamingControlsTests(RemoteCommandTestCase):
+    def make_app(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = directory.name
+        app = groups_window([])
+        app.queue_controller = app.queue_manager.controller
+        app.exp_config = labconfig(self.directory, naming_profiles={'Dataset': DATASET_NAMING})
+        app.output_box = types.SimpleNamespace(output=lambda *args, **kwargs: None)
+        app.previous_default_output_folder = ''
+        app.n_shots = 5
+        app.setup_shot_naming()
+        app.ui.combo_shot_naming.currentTextChanged.connect(app.on_shot_naming_changed)
+        app.ui.spin_naming_batch.valueChanged.connect(app.on_shot_naming_changed)
+        app.ui.lineEdit_shot_output_folder.textChanged.connect(app.on_shot_output_folder_text_changed)
+        app.ui.lineEdit_labscript_file.textChanged.connect(app.on_labscript_file_text_changed)
+        app.ui.lineEdit_labscript_file.setText(os.path.join(self.directory, 'experiment.py'))
+        return app
+
+    def test_profile_api_and_widgets_share_a_non_consuming_preview(self):
+        commands = self.request(self.client.request, 'describe')['commands']
+        self.assertTrue({'get_shot_naming', 'set_shot_naming'}.issubset(commands))
+        options = self.request(self.client.get_shot_naming)
+        self.assertEqual(options['profiles'], {'Standard': False, 'dataset': True})
+        self.assertEqual(options['profile'], 'Standard')
+        self.request(self.client.set_shot_output_folder, os.path.join(self.directory, 'manual'))
+        self.assertTrue(self.request(self.client.get_shot_naming)['manual_folder'])
+        selected = self.request(self.client.set_shot_naming, 'Dataset', 7)
+        self.assertFalse(selected['manual_folder'])
+        self.assertIsNone(selected['preview_error'])
+        self.assertEqual(self.app.ui.combo_shot_naming.currentText(), 'dataset')
+        self.assertEqual(self.app.ui.spin_naming_batch.value(), 7)
+        self.assertIn(os.path.join('Batch_07', 'Set_0000'), selected['next_path'])
+        self.assertTrue(selected['next_path'].endswith('Batch_07_Set_0000_Shot_00_experiment.h5'))
+        self.assertEqual(self.app.ui.lineEdit_shot_naming_preview.text(), selected['next_path'])
+        self.app.ui.spin_naming_batch.setValue(8)
+        self.assertEqual(self.request(self.client.get_shot_naming)['batch_index'], 8)
+        self.app.ui.combo_shot_naming.setCurrentText('Standard')
+        self.assertIsNone(self.request(self.client.get_shot_naming)['batch_index'])
+        self.app.ui.combo_shot_naming.setCurrentText('dataset')
+        self.assertEqual(self.request(self.client.get_shot_naming)['batch_index'], 8)
+        with self.assertRaisesRegex(ValueError, 'nonnegative integer'):
+            self.request(self.client.set_shot_naming, 'Dataset', -1)
+        self.assertFalse(os.path.exists(os.path.join(self.directory, 'experiment')))
 
 
 class DefaultShotControlsTests(RemoteCommandTestCase):

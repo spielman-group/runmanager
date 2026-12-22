@@ -28,7 +28,7 @@ import labscript_utils.h5_lock  # noqa: F401
 import h5py
 import runmanager
 import runmanager.globals_file as globals_file
-from fixtures import RunManager, labconfig
+from fixtures import DATASET_NAMING, RunManager, labconfig
 from runmanager.queueing import QueueController, QueueManager
 
 
@@ -70,6 +70,18 @@ class DefaultSequenceTests(unittest.TestCase):
             increment=False,
         )
         self.assertEqual(next_index, 0, 'and no sequence index was claimed')
+
+    def test_idle_default_uses_standard_with_a_dataset_profile_selected(self):
+        app = self.default_shot_app(naming_profiles={'Dataset': DATASET_NAMING})
+        app.shot_naming_profile = 'Dataset'
+        app.shot_naming_batch_index = 7
+        shot = self.default_shot(app)
+        self.assertEqual(shot['sequence_attrs']['sequence_index'], -1)
+        self.assertEqual(
+            os.path.dirname(shot['path']),
+            os.path.join(self.directory, 'experiment', '2026', '09', '23', 'default'),
+        )
+        self.assertFalse(os.path.exists(os.path.join(self.directory, 'experiment', '2026', '09', '23', 'Batch_07')))
 
     def default_shot(self, app, hour=8):
         """The queue row of one default shot this app produces at this hour."""

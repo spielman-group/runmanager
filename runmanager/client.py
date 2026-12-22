@@ -413,6 +413,9 @@ class RunmanagerClient(ZMQClient):
         sequence_id=None,
         sequence_index=None,
         dry_run=False,
+        *,
+        naming_profile=None,
+        batch_index=None,
     ):
         """Compile the shots the window's globals expand into, and queue them.
 
@@ -464,6 +467,12 @@ class RunmanagerClient(ZMQClient):
             unticked whatever the box says: the shots are not queued and use no
             sequence index, and each compiles only while no queued shot is
             waiting to. ``shot_status`` gives each one's result.
+        naming_profile : str, optional
+            Use this profile's computed output folder and filenames for a new
+            sequence. The window's selection is unchanged.
+        batch_index : int, optional
+            Batch number for a new sequence using a profile with a batch field.
+            Defaults to the window's current batch number.
 
         Returns
         -------
@@ -487,12 +496,16 @@ class RunmanagerClient(ZMQClient):
         Exception
             Whatever else stops the batch being made.
         """
+        naming = {}
+        if naming_profile is not None or batch_index is not None:
+            naming = dict(naming_profile=naming_profile, batch_index=batch_index)
         return self.request(
             'engage',
             submission_mode,
             sequence_id=sequence_id,
             sequence_index=sequence_index,
             dry_run=dry_run,
+            **naming,
         )
 
     def abort(self):
@@ -589,6 +602,14 @@ class RunmanagerClient(ZMQClient):
         """Set the shot output folder"""
         return self.request('set_shot_output_folder', value)
 
+    def get_shot_naming(self):
+        """Return the selected profile, batch index, profile options and next-path preview."""
+        return self.request('get_shot_naming')
+
+    def set_shot_naming(self, profile: str, batch_index: int | None = None):
+        """Select the profile and computed output folder and return the next-path preview."""
+        return self.request('set_shot_naming', profile, batch_index=batch_index)
+
     def error_in_globals(self):
         """True if any tab of an active group contains error(s)"""
         return self.request('error_in_globals')
@@ -601,7 +622,10 @@ class RunmanagerClient(ZMQClient):
         """Reset the shot output folder to the default path"""
         return self.request('reset_shot_output_folder')
 
-    def submit_shots(self, entries, sequence_id=None, sequence_index=None):
+    def submit_shots(
+        self, entries, sequence_id=None, sequence_index=None, *,
+        naming_profile=None, batch_index=None,
+    ):
         """Submit one shot per entry, each with the globals that entry names.
 
         ``entries`` is a list of ``{global_name: value}`` dicts; one entry is
@@ -619,8 +643,10 @@ class RunmanagerClient(ZMQClient):
         after every shot of it runmanager has made, whatever ran in between.
         Pass its ``sequence_index`` too: two sequences started in the same
         second share an id, and runmanager refuses to guess between them.
-        Runmanager remembers its sequences only until it restarts, so a
-        sequence it has no record of is refused.
+        For a new sequence, pass ``naming_profile`` and optionally ``batch_index``
+        to use the profile's computed folder and filenames without changing the
+        window's selection. Runmanager restores named sequences with queued
+        shots. A sequence it has no record of is refused.
 
         Each submitted shot is written with its ``shot_id`` as a root
         attribute of its h5 file, which is where the id handed back here
@@ -652,11 +678,15 @@ class RunmanagerClient(ZMQClient):
         scan, or a value read at compile time, and not the one submitted. The
         boxes are the caller's to manage, through get_scan_enabled,
         set_scan_enabled, get_jit_enabled and set_jit_enabled."""
+        naming = {}
+        if naming_profile is not None or batch_index is not None:
+            naming = dict(naming_profile=naming_profile, batch_index=batch_index)
         return self.request(
             'submit_shots',
             list(entries),
             sequence_id=sequence_id,
             sequence_index=sequence_index,
+            **naming,
         )
 
     def shot_status(self, shot_ids):

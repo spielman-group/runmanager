@@ -36,7 +36,7 @@ import numpy as np
 from labscript_utils.labconfig import LabConfig
 from labscript_utils.ls_zprocess import ProcessTree, zmq_push_multipart
 from labscript_utils.file_utils import next_available_indexed_filepath
-from labscript_utils.lookup_format import format_lookup_string
+from labscript_utils.lookup_format import format_lookup_string, unescape_braces
 
 from runmanager import globals_file
 from runmanager.evaluator import evaluate_globals
@@ -79,12 +79,39 @@ def next_sequence_index(shot_basedir, dt, increment=True):
         return sequence_index
 
 
-def _sequence_format(config, option, fallback, default=False):
-    """The labconfig's ``[runmanager]`` format ``option``, or ``fallback``.
+def _shot_naming_formats(config, profile):
+    """Resolve the naming fields and whether they use a batch index."""
+    section = 'runmanager' if profile == 'Standard' else f'runmanager/naming/{profile}'
+    if profile != 'Standard' and not config.has_section(section):
+        raise ValueError(f'Unknown shot naming profile {profile!r}.')
+    formats = {}
+    for option, default in (
+        ('output_parent_format', ''),
+        ('output_folder_format', os.path.join('%Y', '%m', '%d', '{sequence_index:05d}')),
+        ('filename_prefix_format', '{sequence_timestamp}_{script_basename}'),
+    ):
+        base = config.get('runmanager', option, fallback=default)
+        value = config.get(section, option, fallback=base) if profile != 'Standard' else base
+        if not isinstance(value, str):
+            raise ValueError(f'{option} in {section!r} must be a string.')
+        formats[option] = value
+    uses_batch = False
+    if profile != 'Standard':
+        fields = {
+            name: {field for _, field, _, _ in string.Formatter().parse(value) if field}
+            for name, value in formats.items()
+        }
+        uses_batch = 'batch_index' in fields['output_parent_format']
+        if not uses_batch and any('batch_index' in group for group in fields.values()):
+            raise ValueError(f'{profile!r} must put batch_index in output_parent_format.')
+        if any(field == 'globals' or field.startswith('globals[')
+               for group in fields.values() for field in group):
+            raise ValueError(f'{profile!r} must use a fixed path format for the whole sequence.')
+    return formats, uses_batch
 
-    With ``default``, as for a default shot, its sequence-index field becomes the
-    literal ``default``."""
-    template = config.get('runmanager', option, fallback=fallback)
+
+def _sequence_format(template, default=False):
+    """Replace the sequence index with a label for a default shot."""
     if default:
         template = re.sub(r'\{sequence_index(?::[^}]*)?\}', 'default', template)
     return template
@@ -96,6 +123,9 @@ def new_sequence_details(
     increment_sequence_index=True,
     default=False,
     subdirectory_in_prefix=False,
+    *,
+    naming_profile='Standard',
+    batch_index=None,
 ):
     """Return a new sequence's ``(sequence_attrs, output_dir, filename_prefix)``.
 
@@ -117,6 +147,15 @@ def new_sequence_details(
     formats the folder."""
     if config is None:
         config = LabConfig()
+    if default:
+        naming_profile, batch_index = 'Standard', None
+    formats, uses_batch = _shot_naming_formats(config, naming_profile)
+    if batch_index is not None:
+        if not uses_batch:
+            raise ValueError(f'{naming_profile!r} does not use a batch index.')
+        if type(batch_index) is not int or not 0 <= batch_index <= 2147483647:
+            raise ValueError('The batch index must be a nonnegative integer up to 2147483647.')
+    naming_context = {'batch_index': 0 if batch_index is None else batch_index} if uses_batch else {}
     script_basename = os.path.splitext(os.path.basename(script_path))[0]
     shot_storage = config.get('default', 'experiment_shot_storage')
     shot_basedir = os.path.join(shot_storage, script_basename)
@@ -126,10 +165,12 @@ def new_sequence_details(
     # With the UTC offset in force at that time, which a default sequence's midnight
     # may not share with now:
     now = now.astimezone()
-    parent_format = config.get('runmanager', 'output_parent_format', fallback='')
+    parent_format = formats['output_parent_format']
     if parent_format:
         parent = Path(
-            format_lookup_string(parent_format, {'script_basename': script_basename}, dt=now.date())
+            format_lookup_string(
+                parent_format, dict(naming_context, script_basename=script_basename), dt=now.date()
+            )
         )
         storage = Path(shot_basedir)
         output_parent = storage / parent
@@ -149,7 +190,10 @@ def new_sequence_details(
     sequence_date = now.strftime('%Y-%m-%d')
     # Keep the UTC offset through a clock change. Independent output parents
     # can start with the same sequence index within one second.
-    id_format = '%Y%m%dT%H%M%S.%f%z' if parent_format else '%Y%m%dT%H%M%S%z'
+    id_format = (
+        '%Y%m%dT%H%M%S.%f%z' if parent_format or naming_profile != 'Standard'
+        else '%Y%m%dT%H%M%S%z'
+    )
     sequence_id = now.strftime(id_format) + '_' + script_basename
 
     sequence_attrs = {
@@ -158,32 +202,41 @@ def new_sequence_details(
         'sequence_index': sequence_index,
         'sequence_id': sequence_id,
     }
+    if naming_profile != 'Standard':
+        sequence_attrs['shot_naming_profile'] = naming_profile
+        if uses_batch:
+            sequence_attrs['batch_index'] = naming_context['batch_index']
     context = dict(
         sequence_attrs,
         sequence_timestamp=sequence_timestamp,
         globals={},
+        **naming_context,
     )
 
     # Dated at the sequence's start, for all its shots; each shot fills in only globals:
-    subdir_format = _sequence_format(
-        config,
-        'output_folder_format',
-        os.path.join('%Y', '%m', '%d', '{sequence_index:05d}'),
-        default,
-    )
+    subdir_format = _sequence_format(formats['output_folder_format'], default)
 
     subdir = format_lookup_string(
         subdir_format, context, dt=now, preserve_unresolved_roots=('globals',)
     )
     shot_output_dir = os.path.join(shot_basedir, subdir)
 
-    filename_prefix_format = _sequence_format(
-        config, 'filename_prefix_format', '{sequence_timestamp}_{script_basename}', default
-    )
+    filename_prefix_format = _sequence_format(formats['filename_prefix_format'], default)
     filename_prefix = format_lookup_string(
         filename_prefix_format, context, dt=now,
         preserve_unresolved_roots=('globals', 'run_number'),
     )
+
+    if naming_profile != 'Standard':
+        # Named profiles have fixed paths, so check their resolved directory
+        # before returning a path to the preview or queue.
+        relative = Path(unescape_braces(subdir)) / Path(unescape_braces(filename_prefix))
+        parent = Path(shot_basedir)
+        if (
+            relative.anchor or '..' in relative.parts
+            or not (parent / relative).parent.resolve().is_relative_to(parent.resolve())
+        ):
+            raise ValueError('A shot naming profile must write inside its output parent.')
 
     if subdirectory_in_prefix:
         return sequence_attrs, shot_basedir, os.path.join(subdir, filename_prefix)
@@ -199,6 +252,8 @@ def make_run_files(
     shuffle=False,
     return_infos=False,
     create_files=True,
+    *,
+    taken=(),
 ):
     """Create the run files of ``shots``, and return a generator of what they are.
 
@@ -234,6 +289,7 @@ def make_run_files(
         shuffle,
         return_infos,
         create_files,
+        taken,
     )
 
 
@@ -246,6 +302,7 @@ def _make_run_files(
     shuffle,
     return_infos,
     create_files,
+    taken,
 ):
     indexed_shots = list(enumerate(shots))
     ndigits = int(np.ceil(np.log10(len(indexed_shots))))
@@ -254,11 +311,13 @@ def _make_run_files(
     # Numbered before any file is made, since a number skipped for a file
     # already in the folder takes the sequence beyond len(shots).
     numbered = []
+    taken = set(taken)
     run_no = 0
     for _, shot_globals in indexed_shots:
         runfilename, run_no = next_run_file(
-            output_folder, filename_prefix, shot_globals, run_no, ndigits
+            output_folder, filename_prefix, shot_globals, run_no, ndigits, taken
         )
+        taken.add(os.path.abspath(runfilename))
         numbered.append((runfilename, run_no, shot_globals))
         run_no += 1
     n_runs = run_no

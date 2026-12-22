@@ -106,7 +106,17 @@ __all__ = [
 ]
 
 
-def labconfig(shot_storage, **runmanager_settings):
+DATASET_NAMING = {
+    'output_parent_format': '%%Y/%%m/%%d/Batch_{batch_index:02d}',
+    'output_folder_format': 'Set_{sequence_index:04d}',
+    'filename_prefix_format': (
+        '%%Y_%%m_%%d_Batch_{batch_index:02d}_Set_{sequence_index:04d}'
+        '_Shot_{run_number:02d}_{script_basename}'
+    ),
+}
+
+
+def labconfig(shot_storage, *, naming_profiles=None, **runmanager_settings):
     """A real labconfig storing shots here, with these [runmanager] settings.
 
     Everything else it is asked for falls back to runmanager's default, as a
@@ -116,6 +126,7 @@ def labconfig(shot_storage, **runmanager_settings):
     settings = {
         'default': {'experiment_shot_storage': shot_storage},
         'runmanager': runmanager_settings,
+        **{f'runmanager/naming/{name}': settings for name, settings in (naming_profiles or {}).items()},
     }
     with open(path, 'wb') as f:
         tomli_w.dump(settings, f)

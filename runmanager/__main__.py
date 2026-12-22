@@ -1183,6 +1183,10 @@ class PoppedOutOutputBoxWindow(QtWidgets.QDialog):
 
 
 class RunManager(LabscriptGuiApplication):
+    shot_naming_profile = 'Standard'
+    shot_naming_batch_index = 0
+    shot_naming_profiles = {'Standard': False}
+    non_default_folder = False
 
     app_name = 'runmanager'
     default_config_filename = 'runmanager.toml'
@@ -1368,7 +1372,6 @@ class RunManager(LabscriptGuiApplication):
         # Start a thread to monitor the time of day and create new shot output
         # folders for each day:
         inthread(self.rollover_shot_output_folder)
-        self.non_default_folder = None
 
         # The data from the last time we saved the configuration, so we can
         # know if something's changed:
@@ -1412,7 +1415,25 @@ class RunManager(LabscriptGuiApplication):
                                             ],
                                   }
         self.exp_config = LabConfig(required_params = required_config_params)
+        self.setup_shot_naming()
         logger.info('LabConfig loaded')
+
+    def setup_shot_naming(self):
+        self.shot_naming_profiles = {'Standard': False}
+        for section in self.exp_config.sections():
+            if section.startswith('runmanager/naming/'):
+                name = section.removeprefix('runmanager/naming/')
+                try:
+                    if not name.strip() or name == 'standard':
+                        raise ValueError('Choose a nonempty profile name other than Standard.')
+                    _, uses_batch = runmanager.compiler._shot_naming_formats(self.exp_config, name)
+                except ValueError as exc:
+                    self.output_box.output(f'Cannot load shot naming section {section!r}. {exc}\n', red=True)
+                else:
+                    self.shot_naming_profiles[name] = uses_batch
+        self.ui.combo_shot_naming.addItems(self.shot_naming_profiles)
+        self.ui.label_naming_batch.hide()
+        self.ui.spin_naming_batch.hide()
 
     def setup_axes_tab(self):
         self.axes_model = QtGui.QStandardItemModel()
@@ -1543,6 +1564,8 @@ class RunManager(LabscriptGuiApplication):
             self.on_default_labscript_file_text_changed
         )
         self.ui.lineEdit_shot_output_folder.textChanged.connect(self.on_shot_output_folder_text_changed)
+        self.ui.combo_shot_naming.currentTextChanged.connect(self.on_shot_naming_changed)
+        self.ui.spin_naming_batch.valueChanged.connect(self.on_shot_naming_changed)
 
         # Control buttons; engage, empty queue, restart subprocess:
         self.setup_engage_submission_menu()
@@ -1754,8 +1777,12 @@ class RunManager(LabscriptGuiApplication):
         current_default_output_folder = self.get_default_output_folder()
         if not current_default_output_folder:
             return
-        self.ui.lineEdit_shot_output_folder.setText(current_default_output_folder)
-        self.check_output_folder_update()
+        self.previous_default_output_folder = current_default_output_folder
+        field = self.ui.lineEdit_shot_output_folder
+        if field.text() == current_default_output_folder:
+            self.on_shot_output_folder_text_changed(current_default_output_folder)
+        else:
+            field.setText(current_default_output_folder)
 
     def on_labscript_file_text_changed(self, text):
         enabled = bool(text)
@@ -1780,7 +1807,84 @@ class RunManager(LabscriptGuiApplication):
             self.non_default_folder = True
         self.ui.toolButton_reset_shot_output_folder.setEnabled(self.non_default_folder)
         self.ui.label_non_default_folder.setVisible(self.non_default_folder)
+        self.ui.label_shot_output_folder.setText(
+            'Shot output folder (custom)' if self.non_default_folder else 'Shot output folder'
+        )
         self.ui.lineEdit_shot_output_folder.setToolTip(text)
+        self.update_shot_naming_preview()
+
+    def on_shot_naming_changed(self):
+        combo = self.ui.combo_shot_naming
+        spin = self.ui.spin_naming_batch
+        profile, batch_index = combo.currentText(), spin.value()
+        uses_batch = self.shot_naming_profiles[profile]
+        try:
+            self.preview_shot_naming(
+                profile, batch_index if uses_batch else None, use_manual_folder=False
+            )
+        except (ValueError, LookupError, OSError) as exc:
+            with QtCore.QSignalBlocker(combo), QtCore.QSignalBlocker(spin):
+                combo.setCurrentText(self.shot_naming_profile)
+                spin.setValue(self.shot_naming_batch_index)
+            self.output_box.output(f'Cannot select shot naming. {exc}\n', red=True)
+            return
+        self.shot_naming_profile = profile
+        self.shot_naming_batch_index = batch_index
+        self.ui.label_naming_batch.setVisible(uses_batch)
+        self.ui.spin_naming_batch.setVisible(uses_batch)
+        self.on_reset_shot_output_folder_clicked(False)
+        if not self.ui.lineEdit_labscript_file.text():
+            self.update_shot_naming_preview()
+
+    def update_shot_naming_preview(self):
+        preview = self.ui.lineEdit_shot_naming_preview
+        try:
+            path = self.preview_shot_naming()
+        except (ValueError, LookupError, OSError) as exc:
+            path = f'Cannot preview shot naming. {exc}'
+        preview.setText(path)
+        preview.setCursorPosition(0)
+        preview.setToolTip(path)
+
+    def preview_shot_naming(self, profile=None, batch_index=None, *, use_manual_folder=True):
+        labscript_file = self.ui.lineEdit_labscript_file.text()
+        profile, batch_index = self.resolve_shot_naming(profile, batch_index)
+        if not labscript_file:
+            return ''
+        _, folder, prefix = runmanager.new_sequence_details(
+            labscript_file, config=self.exp_config, increment_sequence_index=False,
+            naming_profile=profile, batch_index=batch_index,
+        )
+        # The legacy format can depend on evaluated shot globals. Show its
+        # template when a path cannot be determined without a shot.
+        if use_manual_folder and self.non_default_folder:
+            folder = self.ui.lineEdit_shot_output_folder.text()
+        else:
+            folder = unescape_braces(folder)
+        try:
+            width = len(str(max((self.n_shots or 1) - 1, 0)))
+            taken = set(self.queue_controller.get_queue_paths()) | self.queue_controller.get_compiling_paths()
+            return runmanager.next_run_file(
+                folder, prefix, {}, run_no=0, width=width, taken=taken
+            )[0]
+        except LookupError:
+            return os.path.join(folder, unescape_braces(prefix) + '_<run>.h5')
+
+    def resolve_shot_naming(self, profile=None, batch_index=None):
+        profile = self.shot_naming_profile if profile is None else profile
+        if not isinstance(profile, str):
+            raise ValueError(f'Unknown shot naming profile {profile!r}.')
+        key = 'Standard' if profile.lower() == 'standard' else profile.lower()
+        if key not in self.shot_naming_profiles:
+            raise ValueError(f'Unknown shot naming profile {profile!r}.')
+        if batch_index is not None:
+            if not self.shot_naming_profiles[key]:
+                raise ValueError(f'{profile!r} does not use a batch index.')
+            if type(batch_index) is not int or not 0 <= batch_index <= 2147483647:
+                raise ValueError('The batch index must be a nonnegative integer up to 2147483647.')
+        elif self.shot_naming_profiles[key]:
+            batch_index = self.shot_naming_batch_index
+        return key, batch_index
 
     def setup_engage_submission_menu(self):
         button = self.ui.pushButton_engage
@@ -1901,7 +2005,7 @@ class RunManager(LabscriptGuiApplication):
         suffix_format = f'_{{index:0{width}d}}'
         # A shot still compiling writes its file after this batch is named, and
         # deletes it again if its row has gone, so its name is not given out.
-        compiling = self.queue_controller.get_compiling_paths()
+        taken = set(self.queue_controller.get_queue_paths()) | self.queue_controller.get_compiling_paths()
         next_index = index_start
         for run_file_info in run_file_infos:
             run_file_info['name_format'] = name_format
@@ -1911,7 +2015,7 @@ class RunManager(LabscriptGuiApplication):
                     suffix_format,
                     start=next_index,
                 )
-                while os.path.abspath(run_file) in compiling:
+                while os.path.abspath(run_file) in taken:
                     run_file, next_index = next_available_indexed_filepath(
                         indexed_path_base,
                         suffix_format,
@@ -1925,7 +2029,7 @@ class RunManager(LabscriptGuiApplication):
                     run_file_info['shot_globals'],
                     next_index,
                     width,
-                    compiling,
+                    taken,
                 )
             run_file_info['path'] = run_file
             # A shot file is named after the run number written into it, so a batch
@@ -1949,7 +2053,8 @@ class RunManager(LabscriptGuiApplication):
         logger.info('end engage')
 
     def engage(
-        self, submission_mode=SUBMISSION_MODE_NEW_SEQUENCE, sequence=None, dry_run=False
+        self, submission_mode=SUBMISSION_MODE_NEW_SEQUENCE, sequence=None, dry_run=False,
+        *, naming_profile=None, batch_index=None,
     ):
         """Make the batch the Engage button makes, returning its queue records.
 
@@ -1979,6 +2084,8 @@ class RunManager(LabscriptGuiApplication):
                 send_to_runviewer,
                 self.expand_pending_shots(),
                 sequence=sequence,
+                naming_profile=naming_profile,
+                batch_index=batch_index,
             )
         except Exception as e:
             self.set_output_tab_error(str(e))
@@ -2016,7 +2123,8 @@ class RunManager(LabscriptGuiApplication):
         return pending
 
     def compile_and_queue_shots(
-        self, submission_mode, send_to_blacs, send_to_runviewer, batch, sequence=None
+        self, submission_mode, send_to_blacs, send_to_runviewer, batch, sequence=None,
+        *, naming_profile=None, batch_index=None,
     ):
         """Make the shots of one batch and put them in the queue.
 
@@ -2031,12 +2139,17 @@ class RunManager(LabscriptGuiApplication):
         Returns the queue records, each carrying its row's identifier, in the
         order the shots were given."""
         mode = SUBMISSION_MODES[submission_mode]
+        if not batch:
+            raise ValueError('No shots to compile: a global that is expanded over has no values.')
         indexed_path_base = self.get_submission_anchor(submission_mode)
         labscript_file = self.ui.lineEdit_labscript_file.text()
         if not labscript_file:
             raise ValueError('No labscript file is selected.')
         output_folder = self.ui.lineEdit_shot_output_folder.text()
-        if send_to_blacs and not output_folder:
+        explicit_naming = naming_profile is not None or batch_index is not None
+        if explicit_naming and (sequence is not None or mode.joins_sequence):
+            raise ValueError('An existing sequence keeps its original shot naming.')
+        if send_to_blacs and not output_folder and not explicit_naming:
             raise ValueError('No output folder is selected.')
         active_groups = self.get_active_groups(interactive=False)
         index_start = None
@@ -2087,6 +2200,15 @@ class RunManager(LabscriptGuiApplication):
                     f"Cannot add shots to sequence {sequence_attrs['sequence_id']}: "
                     f'it is a sequence of {joined}, not of {labscript_file}'
                 )
+        if indexed_path_base is None:
+            naming_profile, batch_index = self.resolve_shot_naming(naming_profile, batch_index)
+            if naming_profile != 'Standard' or explicit_naming:
+                _, folder, prefix = runmanager.new_sequence_details(
+                    labscript_file, config=self.exp_config, increment_sequence_index=False,
+                    naming_profile=naming_profile, batch_index=batch_index,
+                    subdirectory_in_prefix=True,
+                )
+                runmanager.next_run_file(folder, prefix, batch[0][0], run_no=0)
         if mode.clears_queue:
             self.queue_manager.clear()
         logger.info('Making h5 files')
@@ -2103,6 +2225,9 @@ class RunManager(LabscriptGuiApplication):
             sequence_attrs=sequence_attrs,
             name_format=name_format,
             increment_sequence_index=send_to_blacs,
+            naming_profile=naming_profile,
+            batch_index=batch_index,
+            use_profile_folder=explicit_naming and send_to_blacs,
         )
         compile_mode = self.queue_compile_mode_combo.currentData()
         queue_records = []
@@ -2122,8 +2247,9 @@ class RunManager(LabscriptGuiApplication):
                 }
             )
         # Older naming formats can recover their sequence from the trailing number.
-        if name_format is not None and any(
-            field == 'run_number' for _, field, _, _ in string.Formatter().parse(name_format[1])
+        if name_format is not None and (
+            'shot_naming_profile' in queue_records[-1]['sequence_attrs']
+            or any(field == 'run_number' for _, field, _, _ in string.Formatter().parse(name_format[1]))
         ):
             for record in queue_records:
                 record['name_format'] = name_format
@@ -2600,10 +2726,13 @@ class RunManager(LabscriptGuiApplication):
         current_labscript_file = self.ui.lineEdit_labscript_file.text()
         if not current_labscript_file:
             return ''
+        profile, batch_index = self.resolve_shot_naming()
         _, default_output_folder, _ = runmanager.new_sequence_details(
             current_labscript_file,
             config=self.exp_config,
             increment_sequence_index=False,
+            naming_profile=profile,
+            batch_index=batch_index,
         )
         default_output_folder = os.path.normpath(default_output_folder)
         # This is still a template: unresolved globals[...] lookups are shown as
@@ -2640,6 +2769,7 @@ class RunManager(LabscriptGuiApplication):
             if currently_selected_output_folder == self.previous_default_output_folder:
                 self.ui.lineEdit_shot_output_folder.setText(current_default_output_folder)
             self.previous_default_output_folder = current_default_output_folder
+        self.update_shot_naming_preview()
 
     @inmain_decorator()
     def globals_changed(self):
@@ -2736,6 +2866,7 @@ class RunManager(LabscriptGuiApplication):
         else:
             n_shots_string = f'({n_shots} shots)'
         self.ui.pushButton_engage.setText(f'Engage {n_shots_string}')
+        self.update_shot_naming_preview()
 
     def preparse_globals(self):
         active_groups = self.get_active_groups()
@@ -3231,6 +3362,8 @@ class RunManager(LabscriptGuiApplication):
                      'groups_open': groups_open,
                      'current_labscript_file': current_labscript_file,
                      'shot_output_folder': shot_output_folder,
+                     'shot_naming_profile': self.shot_naming_profile,
+                     'shot_naming_batch_index': self.shot_naming_batch_index,
                      'is_using_default_shot_output_folder': is_using_default_shot_output_folder,
                      'send_to_runviewer': send_to_runviewer,
                      'send_to_blacs': send_to_blacs,
@@ -3287,6 +3420,26 @@ class RunManager(LabscriptGuiApplication):
             else:
                 self.open_group(globals_file, group_name)
 
+        profile = runmanager_config.get('shot_naming_profile', 'Standard')
+        batch_index = runmanager_config.get('shot_naming_batch_index', 0)
+        naming_valid = (
+            isinstance(profile, str) and profile in self.shot_naming_profiles
+            and type(batch_index) is int and 0 <= batch_index <= 2147483647
+            and (not self.shot_naming_profiles[profile] or 'shot_naming_batch_index' in runmanager_config)
+        )
+        if naming_valid:
+            self.shot_naming_profile = profile
+            self.shot_naming_batch_index = batch_index
+        else:
+            warning('The saved shot naming or batch is invalid. Using Standard with its computed folder.')
+            self.shot_naming_profile = 'Standard'
+            self.shot_naming_batch_index = 0
+        with QtCore.QSignalBlocker(self.ui.combo_shot_naming), QtCore.QSignalBlocker(self.ui.spin_naming_batch):
+            self.ui.combo_shot_naming.setCurrentText(self.shot_naming_profile)
+            self.ui.spin_naming_batch.setValue(self.shot_naming_batch_index)
+        uses_batch = self.shot_naming_profiles[self.shot_naming_profile]
+        self.ui.label_naming_batch.setVisible(uses_batch)
+        self.ui.spin_naming_batch.setVisible(uses_batch)
         current_labscript_file = runmanager_config.get('current_labscript_file')
         if current_labscript_file is not None:
             if os.path.exists(current_labscript_file):
@@ -3296,11 +3449,11 @@ class RunManager(LabscriptGuiApplication):
                 warning(f'previously selected labscript file {current_labscript_file} no longer exists')
 
         shot_output_folder = runmanager_config.get('shot_output_folder')
-        if shot_output_folder is not None:
+        if naming_valid and shot_output_folder is not None:
             self.ui.lineEdit_shot_output_folder.setText(shot_output_folder)
             self.last_selected_shot_output_folder = os.path.dirname(shot_output_folder)
 
-        if runmanager_config.get('is_using_default_shot_output_folder', False):
+        if not naming_valid or runmanager_config.get('is_using_default_shot_output_folder', False):
             default_output_folder = self.get_default_output_folder()
             self.ui.lineEdit_shot_output_folder.setText(default_output_folder)
             self.last_selected_shot_output_folder = os.path.dirname(default_output_folder)
@@ -3339,6 +3492,15 @@ class RunManager(LabscriptGuiApplication):
                 self.queue_manager.restore_save_data(queue_state, restore_rows=at_startup)
                 self.discard_default_shot()
             restored_queue_state = self.queue_controller.get_queue_state()
+            if at_startup:
+                for item in queue_state.get('items', []):
+                    attrs = item.get('sequence_attrs', {})
+                    name_format = item.get('name_format')
+                    if 'shot_naming_profile' in attrs and name_format is not None:
+                        key = (attrs['sequence_id'], attrs['sequence_index'])
+                        next_run = item['run_no'] + 1
+                        if key not in self.sequences or self.sequences[key][2] < next_run:
+                            self.sequences[key] = (item['path'], attrs, next_run, name_format)
             if at_startup and restored_queue_state['n_items']:
                 # Restored rows that were not compiled yet are compiled ahead,
                 # as they would have been after an Engage:
@@ -3353,6 +3515,7 @@ class RunManager(LabscriptGuiApplication):
                 self.queue_empty_policy_combo.findData(restored_queue_state['empty_queue_policy'])
             )
             self.queue_pause_button.setChecked(restored_queue_state['paused'])
+        self.check_output_folder_update()
 
         self.analysis_submission.restore_save_data(
             runmanager_config.get('analysis_submission')
@@ -3557,6 +3720,9 @@ class RunManager(LabscriptGuiApplication):
         sequence_attrs=None,
         name_format=None,
         increment_sequence_index=True,
+        naming_profile='Standard',
+        batch_index=None,
+        use_profile_folder=False,
     ):
         """Name and number the shot files of a batch, without writing them.
 
@@ -3581,7 +3747,7 @@ class RunManager(LabscriptGuiApplication):
                 name_format=name_format,
             )
         else:
-            using_default = output_folder == self.previous_default_output_folder
+            using_default = use_profile_folder or output_folder == self.previous_default_output_folder
             # A folder the user chose is used as it is. Only the default one has
             # a subdirectory that is a template, so that is the one it separates.
             sequence_attrs, default_output_dir, filename_prefix = (
@@ -3590,6 +3756,8 @@ class RunManager(LabscriptGuiApplication):
                     config=self.exp_config,
                     increment_sequence_index=increment_sequence_index,
                     subdirectory_in_prefix=using_default,
+                    naming_profile=naming_profile,
+                    batch_index=batch_index,
                 )
             )
             if using_default:
@@ -3606,6 +3774,8 @@ class RunManager(LabscriptGuiApplication):
                 filename_prefix,
                 return_infos=True,
                 create_files=False,
+                taken=set(self.queue_controller.get_queue_paths())
+                | self.queue_controller.get_compiling_paths(),
             )
             # How a later batch joining this sequence names its shots.
             name_format = (output_folder, filename_prefix)
@@ -4268,6 +4438,9 @@ class RunmanagerServer(ZMQServer):
         sequence_id=None,
         sequence_index=None,
         dry_run=False,
+        *,
+        naming_profile=None,
+        batch_index=None,
     ):
         """Make the shots the globals expand into and queue them, as Engage does;
         returns a receipt per shot. submission_mode: 'new_sequence' (default),
@@ -4275,10 +4448,17 @@ class RunmanagerServer(ZMQServer):
         the queue first. To join an earlier sequence instead, pass its sequence_id
         and sequence_index, as a receipt gives them. dry_run=True compiles every
         shot without running it, using no sequence index and yielding to queued
-        shots; shot_status gives the results."""
+        shots; shot_status gives the results. A fresh sequence may explicitly
+        select naming_profile and batch_index for the computed output folder."""
         self.app.wait_until_preparse_complete()
         sequence = None if sequence_id is None else (sequence_id, sequence_index)
-        records = inmain(self.app.engage, submission_mode, sequence, dry_run)
+        if naming_profile is None and batch_index is None:
+            records = inmain(self.app.engage, submission_mode, sequence, dry_run)
+        else:
+            records = inmain(
+                self.app.engage, submission_mode, sequence, dry_run,
+                naming_profile=naming_profile, batch_index=batch_index,
+            )
         return [shot_receipt(record) for record in records]
 
     @inmain_decorator()
@@ -4394,6 +4574,43 @@ class RunmanagerServer(ZMQServer):
         shot_output_folder = os.path.abspath(value)
         self.app.ui.lineEdit_shot_output_folder.setText(shot_output_folder)
 
+    @inmain_decorator()
+    def handle_get_shot_naming(self):
+        """Read the naming profile, options and indicative next path. Profile
+        options say whether they use a batch index. No number is claimed."""
+        profile, batch_index = self.app.resolve_shot_naming()
+        try:
+            preview = self.app.preview_shot_naming()
+        except (ValueError, LookupError, OSError) as exc:
+            preview, error = '', str(exc)
+        else:
+            error = None
+        return {
+            'profile': profile,
+            'profiles': dict(self.app.shot_naming_profiles),
+            'batch_index': batch_index,
+            'next_path': preview,
+            'preview_error': error,
+            'manual_folder': bool(self.app.non_default_folder),
+        }
+
+    @inmain_decorator()
+    def handle_set_shot_naming(self, profile: str, batch_index: int | None = None):
+        """Select naming for new sequences and use its computed output folder.
+        Returns the selection and a preview. Idle default shots use Standard."""
+        if not isinstance(profile, str):
+            raise ValueError('A shot naming profile name must be a string.')
+        profile, batch_index = self.app.resolve_shot_naming(profile, batch_index)
+        self.app.preview_shot_naming(profile, batch_index, use_manual_folder=False)
+        combo = self.app.ui.combo_shot_naming
+        spin = self.app.ui.spin_naming_batch
+        with QtCore.QSignalBlocker(combo), QtCore.QSignalBlocker(spin):
+            combo.setCurrentText(profile)
+            if batch_index is not None:
+                spin.setValue(batch_index)
+        self.app.on_shot_naming_changed()
+        return self.handle_get_shot_naming()
+
     def handle_error_in_globals(self):
         """Whether any active global fails to evaluate. Engage refuses while one
         does."""
@@ -4418,10 +4635,15 @@ class RunmanagerServer(ZMQServer):
         """Return the shot output folder to the default."""
         self.app.on_reset_shot_output_folder_clicked(None)
 
-    def handle_submit_shots(self, entries, sequence_id=None, sequence_index=None):
+    def handle_submit_shots(
+        self, entries, sequence_id=None, sequence_index=None, *,
+        naming_profile=None, batch_index=None,
+    ):
         """Make and queue one shot per entry, each a {name: value} dict of the
         globals it sets; returns a receipt per shot. To add to an earlier
-        submission's sequence, pass its sequence_id and sequence_index."""
+        submission's sequence, pass its sequence_id and sequence_index. A fresh
+        sequence can select naming_profile and batch_index without changing the
+        window's naming selection."""
         # Every entry is evaluated before any shot is made, and the batch is made in
         # one go, since a filename and a run number are claimed by the batch being
         # made. A refusal therefore queues nothing.
@@ -4434,6 +4656,15 @@ class RunmanagerServer(ZMQServer):
         names = set(entries[0])
         if any(set(entry) != names for entry in entries):
             raise ValueError('Cannot submit entries that name different globals')
+        naming = {}
+        if naming_profile is not None or batch_index is not None:
+            if sequence_id is not None:
+                raise ValueError('An existing sequence keeps its original shot naming.')
+            naming_profile, batch_index = inmain(
+                self.app.resolve_shot_naming, naming_profile, batch_index
+            )
+            inmain(self.app.preview_shot_naming, naming_profile, batch_index, use_manual_folder=False)
+            naming = dict(naming_profile=naming_profile, batch_index=batch_index)
         # The preparse writes each global's expansion type, so the globals are
         # read once it has finished, as an Engage reads them.
         self.app.wait_until_preparse_complete()
@@ -4489,6 +4720,7 @@ class RunmanagerServer(ZMQServer):
             send_to_runviewer,
             batch,
             sequence=None if sequence_id is None else (sequence_id, sequence_index),
+            **naming,
         )
         return [shot_receipt(record) for record in records]
 

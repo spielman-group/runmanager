@@ -507,22 +507,52 @@ Use one ``{run_number}`` or zero-padded field such as ``{run_number:02d}`` in
 The folder and the rest of the name are fixed for the sequence when that field is
 used. When the field is omitted, Runmanager appends the number as usual.
 
-For a Dario-compatible Batch, start with an unused Batch folder and set the
-following values in labconfig. Double percent signs are required in labconfig
-date formats.
+Shot naming profiles
+~~~~~~~~~~~~~~~~~~~~
+
+The **Shot naming** dropdown selects the directory and filename formats for new
+sequences. **Standard** uses the existing ``[runmanager]`` settings. Named
+profiles inherit those settings and can override any of the three naming formats.
+Use formats that stay fixed across each sequence in named profiles.
+
+For Dario-compatible dataset naming, place the following profile in LabConfig.
+If the Standard settings previously contained the dataset formats, move them to
+the named section so that Standard uses the lab's ordinary formats. Double percent
+signs are required in LabConfig date formats.
 
 .. code-block:: toml
 
-    [runmanager]
-    output_parent_format = "%%Y/%%m/%%d/Batch_00"
+    ["runmanager/naming/MOT Dataset"]
+    output_parent_format = "%%Y/%%m/%%d/Batch_{batch_index:02d}"
     output_folder_format = "Set_{sequence_index:04d}"
-    filename_prefix_format = "%%Y_%%m_%%d_Batch_00_Set_{sequence_index:04d}_Shot_{run_number:02d}_{script_basename}"
+    filename_prefix_format = "%%Y_%%m_%%d_Batch_{batch_index:02d}_Set_{sequence_index:04d}_Shot_{run_number:02d}_{script_basename}"
 
-Restart Runmanager to load the settings and select its default output folder.
+Restart Runmanager once to load new LabConfig sections. Select **mot dataset**
+and check **Next shot path** before engaging. For a named profile with
+``{batch_index}`` in its output parent, **Batch** controls that field throughout
+the formats and starts at zero. Select a new batch number to start another Batch
+on the same day. Returning to an existing Batch resumes its Set counter.
+Runmanager saves the selected profile and batch together in its normal
+configuration. A saved configuration written before profiles opens with
+Standard.
+
 With ``MOT_Dataset.py`` selected, each five-entry ``submit_shots`` call that
 starts a new sequence gets its own Set folder and names its shots ``Shot_00``
-through ``Shot_04``. To begin another Batch, change the Batch label in both
-settings. Keep the Batch's ``.next_sequence_index`` file when resuming it.
+through ``Shot_04``. The preview reads the next path without claiming a number.
+Selecting a profile or changing the batch restores the profile's computed
+directory. Selecting a custom shot output folder afterwards controls where the
+next GUI engagement writes, while the selected profile supplies the filename.
+
+Remote callers can use ``get_shot_naming()`` for the available profiles, current
+selection and next-path preview, and ``set_shot_naming("MOT Dataset", 7)`` to
+change the GUI selection and its computed output folder. Profile names are
+case-insensitive. For a single new
+sequence, use ``engage(naming_profile="MOT Dataset", batch_index=7)`` or pass those
+same keywords to ``submit_shots(entries, ...)``. An explicit profile uses its
+computed directory and leaves the GUI selection in place. Queued shots and
+shots appended to a sequence keep the sequence's original naming. For queued
+calibration shots that belong to the campaign, submit them with the campaign
+profile and batch. Runmanager's empty-queue default shots always use Standard.
 
 The shot queue
 --------------
