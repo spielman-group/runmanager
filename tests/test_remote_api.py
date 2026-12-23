@@ -41,10 +41,12 @@ import numpy as np
 from qtutils import inmain
 from qtutils.qt.QtCore import QCoreApplication, QEvent, Qt
 from qtutils.qt.QtGui import QStandardItemModel
-from qtutils.qt.QtWidgets import QApplication
+from qtutils.qt.QtWidgets import QApplication, QComboBox
 import runmanager
 import runmanager.globals_file as globals_file
 from runmanager.client import (
+    COMPILE_COMPILED,
+    COMPILE_WAITING,
     SUBMISSION_MODE_LAST_SEQUENCE,
     SUBMISSION_MODE_LAST_SEQUENCE_CLEAR_QUEUE,
     RunmanagerClient,
@@ -327,6 +329,30 @@ class SubmitShotsTests(RemoteCommandTestCase):
     def expressions(self):
         """The expressions the window is left holding."""
         return self.request(self.client.get_values, raw=True)
+
+    def test_new_engage_and_submit_rows_keep_the_compile_mode_they_were_given(self):
+        combo = QComboBox()
+        combo.addItem('Eager compile', COMPILE_MODE_EAGER)
+        combo.addItem('Lazy compile', COMPILE_MODE_LAZY)
+        combo.currentIndexChanged.connect(
+            lambda index: RunManager.on_queue_compile_mode_changed(self.app, index)
+        )
+        self.app.queue_compile_mode_combo = combo
+
+        self.request(self.client.set_compile_mode, 'lazy')
+        lazy = self.request(self.client.engage) + self.submit({'x': 1})
+        self.request(self.client.set_compile_mode, 'eager')
+        eager = self.request(self.client.engage) + self.submit({'x': 2})
+        self.request(self.client.set_compile_mode, 'lazy')
+        self.app.compiling.set()
+        ids = [shot['shot_id'] for shot in lazy + eager]
+
+        def compile_states():
+            status = self.request(self.client.shot_status, ids)
+            return [status[shot_id]['compile'] for shot_id in ids]
+
+        wait_for(lambda: compile_states()[-2:] == [COMPILE_COMPILED] * 2)
+        self.assertEqual(compile_states(), [COMPILE_WAITING] * 2 + [COMPILE_COMPILED] * 2)
 
     def test_a_batch_is_distinct_shots_of_one_new_sequence_added_to_the_queue(self):
         # A submitted shot's file is not written until it compiles, so the
@@ -1912,7 +1938,55 @@ class DefaultShotControlsTests(RemoteCommandTestCase):
             app.on_default_labscript_file_text_changed
         )
         app.queue_empty_policy_combo.currentIndexChanged.connect(app.on_queue_empty_policy_changed)
+        app.queue_compile_mode_combo.currentIndexChanged.connect(app.on_queue_compile_mode_changed)
         return app
+
+    def test_compile_mode_syncs_with_the_queue_tab_and_rejects_invalid_inputs(self):
+        commands = self.request(self.client.request, 'describe')['commands']
+        self.assertTrue({'get_compile_mode', 'set_compile_mode'}.issubset(commands))
+        self.assertEqual(self.request(self.client.get_compile_mode), 'eager')
+        self.assertEqual(self.request(self.client.set_compile_mode, 'lazy'), 'lazy')
+        combo = self.app.queue_compile_mode_combo
+        self.assertEqual(combo.currentText(), 'Lazy compile')
+        for invalid in ('', 'Lazy', 'junk'):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.request(self.client.set_compile_mode, invalid)
+        with self.assertRaises(TypeError):
+            self.request(self.client.set_compile_mode, None)
+        self.assertEqual(self.request(self.client.get_compile_mode), 'lazy')
+        self.assertEqual(combo.currentText(), 'Lazy compile')
+        combo.setCurrentIndex(combo.findData(COMPILE_MODE_EAGER))
+        self.assertEqual(self.request(self.client.get_compile_mode), 'eager')
+
+    def test_changing_compile_mode_during_default_compilation_keeps_default_cycling(self):
+        script = Path(self.directory, 'default.py')
+        script.touch()
+        self.request(self.client.set_default_labscript_file, str(script))
+        self.request(self.client.set_empty_queue_policy, 'default_labscript')
+        self.app.analysis_submission = types.SimpleNamespace(notify_shot_complete=lambda path: None)
+        started = queue.Queue()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def compile_default(labscript_file, path):
+            started.put(path)
+            return release.wait(10), ''
+
+        self.app.queue_manager.compile_run_file_callback = compile_default
+        self.assertEqual(self.request(self.client.queue_exchange)['state'], 'none')
+        wait_for(lambda: not started.empty())
+        first_path = started.get_nowait()
+        self.request(self.client.set_compile_mode, 'lazy')
+        release.set()
+        wait_for(lambda: self.app._default_shot_ready is not None)
+        first = self.request(self.client.queue_exchange)
+        self.assertEqual(first['path'], first_path)
+        outcome = dict(first, status='completed')
+        self.assertEqual(self.request(self.client.queue_exchange, outcome=outcome)['state'], 'none')
+        wait_for(lambda: self.app._default_shot_ready is not None)
+        second = self.request(self.client.queue_exchange)
+        self.assertEqual(second['path'], started.get_nowait())
+        self.assertNotEqual(first['shot_id'], second['shot_id'])
 
     def test_default_shot_commands_sync_with_the_queue_tab_and_validate(self):
         script = os.path.join(self.directory, 'default.py')

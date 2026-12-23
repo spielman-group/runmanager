@@ -24,7 +24,12 @@ from qtutils.qt.QtWidgets import QApplication
 
 # fixtures stubs the splash and does the guarded import of the application.
 from fixtures import DATASET_NAMING, RunManager, labconfig, load_main_ui
-from runmanager.queueing import EMPTY_QUEUE_DEFAULT_LABSCRIPT, QueueController, QueueManager
+from runmanager.queueing import (
+    COMPILE_MODE_LAZY,
+    EMPTY_QUEUE_DEFAULT_LABSCRIPT,
+    QueueController,
+    QueueManager,
+)
 
 _qapplication = None
 
@@ -65,6 +70,7 @@ class QueueInConfigurationTests(unittest.TestCase):
         self.addCleanup(app.queue_manager.shutdown)
         app.setup_queue_tab()
         app.queue_empty_policy_combo.currentIndexChanged.connect(app.on_queue_empty_policy_changed)
+        app.queue_compile_mode_combo.currentIndexChanged.connect(app.on_queue_compile_mode_changed)
         app.ui.lineEdit_default_labscript_file.textChanged.connect(
             app.on_default_labscript_file_text_changed
         )
@@ -83,11 +89,14 @@ class QueueInConfigurationTests(unittest.TestCase):
         closing.ui.lineEdit_default_labscript_file.setText(script)
         combo = closing.queue_empty_policy_combo
         combo.setCurrentIndex(combo.findData(EMPTY_QUEUE_DEFAULT_LABSCRIPT))
+        combo = closing.queue_compile_mode_combo
+        combo.setCurrentIndex(combo.findData(COMPILE_MODE_LAZY))
         closing.save_configuration(path)
 
         starting = self.session()
         starting.load_configuration(path, at_startup=True)
         self.assertEqual(starting.queue_controller.get_queue_paths(), [a, b])
+        self.assertEqual(starting.queue_compile_mode_combo.currentData(), COMPILE_MODE_LAZY)
 
         running = self.session(c)
         running.load_configuration(path)
@@ -98,6 +107,8 @@ class QueueInConfigurationTests(unittest.TestCase):
         self.assertEqual(running.ui.lineEdit_default_labscript_file.text(), script)
         self.assertEqual(state['empty_queue_policy'], EMPTY_QUEUE_DEFAULT_LABSCRIPT)
         self.assertEqual(running.queue_empty_policy_combo.currentData(), state['empty_queue_policy'])
+        self.assertEqual(state['compile_mode'], COMPILE_MODE_LAZY)
+        self.assertEqual(running.queue_compile_mode_combo.currentData(), COMPILE_MODE_LAZY)
 
     def test_profile_and_batch_restore_together_with_original_queue_naming(self):
         script = Path(self.directory, 'experiment.py')

@@ -594,6 +594,14 @@ class RunmanagerClient(ZMQClient):
         """
         return self.request('set_empty_queue_policy', value)
 
+    def get_compile_mode(self) -> str:
+        """Return the Queue tab's compile mode for new rows, 'eager' or 'lazy'."""
+        return self.request('get_compile_mode')
+
+    def set_compile_mode(self, value: str) -> str:
+        """Set and return 'eager' or 'lazy' for newly queued shots."""
+        return self.request('set_compile_mode', value)
+
     def get_shot_output_folder(self):
         """Get the current shot output folder"""
         return self.request('get_shot_output_folder')

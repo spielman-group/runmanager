@@ -4562,6 +4562,21 @@ class RunmanagerServer(ZMQServer):
         self.app.queue_empty_policy_combo.setCurrentIndex(index)
         return self.handle_get_empty_queue_policy()
 
+    def handle_get_compile_mode(self) -> str:
+        """Return 'eager' or 'lazy', the Queue tab's compile mode for new rows."""
+        return self.app.queue_controller.get_queue_state()['compile_mode']
+
+    @inmain_decorator()
+    def handle_set_compile_mode(self, value: str) -> str:
+        """Set and return the compile mode for new queue rows. Use 'eager' or 'lazy'."""
+        value = self._coerce_remote_text(value, 'Compile mode')
+        combo = self.app.queue_compile_mode_combo
+        index = combo.findData(value)
+        if index < 0:
+            raise ValueError(f'Invalid compile mode: {value!r}. Use eager or lazy.')
+        combo.setCurrentIndex(index)
+        return self.handle_get_compile_mode()
+
     @inmain_decorator()
     def handle_get_shot_output_folder(self):
         """The folder new shot files are written to."""

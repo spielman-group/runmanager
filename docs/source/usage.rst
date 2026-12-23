@@ -614,6 +614,17 @@ queue tab's *Compile mode*, kept on each row from the engage that made it, says 
     waits instead of running its local override shot. An uncompiled row at the head is
     compiled this way whatever its mode.
 
+Use ``get_compile_mode()`` to read the Queue tab's setting. Pass exactly
+``"eager"`` or ``"lazy"`` to ``set_compile_mode(value)`` to change it and read back
+the applied value. The experiment Agent exposes both commands through
+``describe(app="runmanager")`` and ``call``. Runmanager saves the selection with
+the rest of its configuration. The change applies to rows subsequently queued
+by Engage or ``submit_shots``. Existing rows keep their compile mode, and
+empty-queue default shots follow the default-shot policy.
+
+Compile mode controls when Runmanager compiles a queued shot. :ref:`JIT globals
+<usage:JIT globals>` control which values Runmanager reads at compilation.
+
 Only a compiled row is offered to BLACS. When runmanager starts and restores its queue,
 the eager rows not yet compiled are compiled ahead.
 
