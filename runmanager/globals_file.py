@@ -118,6 +118,7 @@ def _normalise_document(data):
 
 
 def detect_backend(globals_file):
+    globals_file = os.fsdecode(globals_file)
     ext = os.path.splitext(globals_file)[1].lower()
     if ext == ".toml":
         return "toml"
@@ -133,7 +134,7 @@ def is_legacy_hdf5(globals_file):
 
 
 def default_toml_path(globals_file):
-    root, _ = os.path.splitext(globals_file)
+    root, _ = os.path.splitext(os.fsdecode(globals_file))
     return root + ".toml"
 
 
@@ -189,6 +190,7 @@ def load_legacy_hdf5_document(globals_file):
 
 @_locked
 def save_document(globals_file, document):
+    globals_file = os.fsdecode(globals_file)
     if detect_backend(globals_file) != "toml":
         raise LegacyGlobalsFileError(
             "Legacy HDF5 globals files are import-only. Save to a .toml globals file instead."

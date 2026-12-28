@@ -131,3 +131,16 @@ class LegacyGlobalsFileTests(unittest.TestCase):
             'x': ('[1, 2]', 'ms', 'outer'),
             'fixed': ('3', '-', ''),
         }})
+
+        legacy_path = os.fsencode(self.path)
+        toml_path = os.path.splitext(self.path)[0] + '.toml'
+        with self.subTest('file type'):
+            self.assertTrue(globals_file.is_legacy_hdf5(legacy_path))
+        with self.subTest('suggested conversion path'):
+            self.assertEqual(globals_file.default_toml_path(legacy_path), toml_path)
+        with self.subTest('conversion'):
+            globals_file.convert_to_toml(legacy_path, os.fsencode(toml_path))
+            self.assertEqual(
+                runmanager.get_globals({'scans': toml_path}),
+                runmanager.get_globals(groups),
+            )
