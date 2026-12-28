@@ -3375,12 +3375,12 @@ class RunManager(LabscriptGuiApplication):
         return save_data
 
     def load_configuration(self, filename, at_startup=False):
-        # Close all files:
+        appconfig, save_target = load_appconfig(filename, return_save_path=True)
+        runmanager_config = appconfig.get('runmanager_state', {})
+        # Keep the current globals open if the configuration cannot be read.
         save_data = self.get_save_data()
         for globals_file in save_data['h5_files_open']:
             self.close_globals_file(globals_file, confirm=False)
-        appconfig, save_target = load_appconfig(filename, return_save_path=True)
-        runmanager_config = appconfig.get('runmanager_state', {})
 
         has_been_a_warning = [False]
         def warning(message):
@@ -3390,6 +3390,7 @@ class RunManager(LabscriptGuiApplication):
             self.output_box.output(f'Warning: {message}\n', red=True)
 
         opened_globals_files = {}
+        unrestored_globals = set()
         for globals_file in runmanager_config.get('h5_files_open', []):
             if os.path.exists(globals_file):
                 try:
@@ -3397,9 +3398,11 @@ class RunManager(LabscriptGuiApplication):
                     opened_globals_files[globals_file] = opened_globals_file
                     self.last_opened_globals_folder = os.path.dirname(opened_globals_file)
                 except Exception: # noqa: BLE001 redirect all exceptions to appropriate thread
+                    unrestored_globals.add('h5_files_open')
                     raise_exception_in_thread(sys.exc_info())
                     continue
             else:
+                unrestored_globals.add('h5_files_open')
                 self.output_box.output(f'\nWarning: globals file {globals_file} no longer exists\n', red=True)
 
         for globals_file, group_name in runmanager_config.get('active_groups', []):
@@ -3408,6 +3411,7 @@ class RunManager(LabscriptGuiApplication):
                 group_active_item = self.get_group_item_by_name(globals_file, group_name, self.GROUPS_COL_ACTIVE)
                 group_active_item.setCheckState(QtCore.Qt.CheckState.Checked)
             except LookupError:
+                unrestored_globals.add('active_groups')
                 warning(f"previously active group '{group_name}' in {globals_file} no longer exists")
 
         for globals_file, group_name in runmanager_config.get('groups_open', []):
@@ -3416,6 +3420,7 @@ class RunManager(LabscriptGuiApplication):
             try:
                 self.get_group_item_by_name(globals_file, group_name, self.GROUPS_COL_NAME)
             except LookupError:
+                unrestored_globals.add('groups_open')
                 warning(f"previously open group '{group_name}' in {globals_file} no longer exists")
             else:
                 self.open_group(globals_file, group_name)
@@ -3494,6 +3499,9 @@ class RunManager(LabscriptGuiApplication):
             restored_queue_state = self.queue_controller.get_queue_state()
             if at_startup:
                 for item in queue_state.get('items', []):
+                    if isinstance(item, str):
+                        # A path-only queue row has no sequence metadata to restore.
+                        continue
                     attrs = item.get('sequence_attrs', {})
                     name_format = item.get('name_format')
                     if 'shot_naming_profile' in attrs and name_format is not None:
@@ -3522,6 +3530,10 @@ class RunManager(LabscriptGuiApplication):
         )
         self.restore_geometry(runmanager_config)
         self.configuration_loaded(save_target)
+        # Count missing globals as unsaved differences so a geometry-only
+        # autosave on quit cannot remove the saved selections without asking.
+        for key in unrestored_globals:
+            self.last_save_data[key] = runmanager_config[key]
 
     def compile_run_file(self, labscript_file, run_file):
         """Return ``(success, error)``: whether the file compiled and, if not, its traceback."""

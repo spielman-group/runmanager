@@ -13,14 +13,21 @@
 #####################################################################
 """The shots waiting in the queue, in a saved configuration."""
 import os
+import queue
 import tempfile
 import threading
 import types
 import unittest
 from pathlib import Path
+from tomllib import TOMLDecodeError
+from unittest import mock
 
+from labscript_utils.labconfig import load_appconfig, save_appconfig
+from qtutils.qt.QtCore import Qt
 from qtutils.qt.QtGui import QStandardItemModel
-from qtutils.qt.QtWidgets import QApplication
+from qtutils.qt.QtWidgets import QApplication, QMessageBox
+import runmanager
+import runmanager.globals_file as globals_file
 
 # fixtures stubs the splash and does the guarded import of the application.
 from fixtures import DATASET_NAMING, RunManager, labconfig, load_main_ui
@@ -109,6 +116,54 @@ class QueueInConfigurationTests(unittest.TestCase):
         self.assertEqual(running.queue_empty_policy_combo.currentData(), state['empty_queue_policy'])
         self.assertEqual(state['compile_mode'], COMPILE_MODE_LAZY)
         self.assertEqual(running.queue_compile_mode_combo.currentData(), COMPILE_MODE_LAZY)
+
+    def test_startup_restores_path_only_queue_rows_and_the_saved_controls(self):
+        shot = os.path.join(self.directory, 'legacy.h5')
+        config = save_appconfig(os.path.join(self.directory, 'runmanager.toml'), {
+            'runmanager_state': {
+                'queue_state': {'items': [shot], 'paused': True, 'compile_mode': COMPILE_MODE_LAZY},
+            },
+        })
+        app = self.session()
+        app.load_configuration(config, at_startup=True)
+
+        self.assertEqual(app.queue_controller.get_queue_paths(), [shot])
+        self.assertTrue(app.queue_pause_button.isChecked())
+        self.assertEqual(app.queue_compile_mode_combo.currentData(), COMPILE_MODE_LAZY)
+
+    def test_a_failed_configuration_read_leaves_open_and_active_globals_in_place(self):
+        globals_path = os.path.join(self.directory, 'globals.toml')
+        globals_file.new_globals_file(globals_path)
+        runmanager.new_group(globals_path, 'active')
+        app = self.session()
+        app.preparse_globals_required = queue.Queue()
+        app.setup_groups_tab()
+        app.open_globals_file(globals_path)
+        active = app.get_group_item_by_name(globals_path, 'active', app.GROUPS_COL_ACTIVE)
+        active.setCheckState(Qt.CheckState.Checked)
+        corrupt = Path(self.directory, 'interrupted.toml')
+        corrupt.write_text('[runmanager_state\n', encoding='utf-8')
+
+        with self.assertRaises(TOMLDecodeError):
+            app.load_configuration(corrupt)
+
+        self.assertEqual(app.get_active_groups(interactive=False), {'active': globals_path})
+
+    def test_quitting_after_incomplete_globals_restore_does_not_silently_save(self):
+        missing = os.path.join(self.directory, 'unavailable.toml')
+        selection = {'h5_files_open': [missing], 'active_groups': [[missing, 'controls']]}
+        config = save_appconfig(os.path.join(self.directory, 'runmanager.toml'), {
+            'runmanager_state': selection,
+        })
+        app = self.session()
+        app.output_box = types.SimpleNamespace(output=lambda *args, **kwargs: None)
+        app.load_configuration(config, at_startup=True)
+        app.ui.resize(app.ui.width() + 80, app.ui.height() + 80)
+
+        with mock.patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.No):
+            self.assertTrue(app.offer_to_save_changes('Quit runmanager', quitting=True))
+
+        self.assertEqual(load_appconfig(config)['runmanager_state'], selection)
 
     def test_profile_and_batch_restore_together_with_original_queue_naming(self):
         script = Path(self.directory, 'experiment.py')
