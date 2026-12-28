@@ -16,6 +16,7 @@ import queue
 import signal
 import sys
 import threading
+import tokenize
 import traceback
 from types import ModuleType
 
@@ -122,7 +123,7 @@ class BatchProcessor:
                 try:
                     self.compiling = True
                     labscript.labscript_init(run_file, labscript_file=labscript_file)
-                    with open(labscript_file) as f:
+                    with tokenize.open(labscript_file) as f:
                         source = f.read()
                     if (labscript_file, source) != (self.script_path, self.script_source):
                         self.script_code = compile(

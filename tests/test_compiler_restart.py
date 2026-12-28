@@ -22,11 +22,15 @@ import queue
 import threading
 import types
 import unittest
+from types import ModuleType
 from unittest import mock
 
+import pytest
 import zmq
 from qtutils.qt.QtWidgets import QApplication, QPushButton
 from zprocess.process_tree import ReadQueue, WriteQueue
+import runmanager
+from runmanager import batch_compiler
 
 # fixtures stubs the splash and does the guarded import of the application.
 from fixtures import RunManager, main_module, wait_for
@@ -121,6 +125,30 @@ class RestartDuringCompileTests(unittest.TestCase):
         self.assertEqual([success for success, _ in first], [False])
         self.assertEqual(old.compiled, ['first.h5'])
         self.assertEqual(new.compiled, ['later.h5'])
+
+
+@pytest.mark.parametrize('encoding', ('utf-8', 'utf-8-sig', 'cp1252'))
+def test_the_compiler_honours_script_encodings(tmp_path, encoding):
+    shot = tmp_path / 'shot.h5'
+    runmanager.make_single_run_file(str(shot), {}, {}, {}, 0, 1)
+    processor = batch_compiler.BatchProcessor.__new__(batch_compiler.BatchProcessor)
+    processor.script_module = ModuleType('__main__')
+    processor.script_module_clean_dict = processor.script_module.__dict__.copy()
+    processor.script_path = processor.script_source = None
+    watcher = types.SimpleNamespace(lock=threading.Lock())
+    script = tmp_path / 'experiment.py'
+    source = (
+        f'# coding: {encoding}\n'
+        'from pathlib import Path\n'
+        'Path(__file__).with_suffix(".txt").write_text("µs", encoding="utf-8")\n'
+    )
+    script.write_text(source, encoding=encoding)
+
+    with mock.patch.object(batch_compiler, 'module_watcher', watcher, create=True):
+        success, error = processor.compile(str(script), str(shot))
+
+    assert success, error
+    assert script.with_suffix('.txt').read_text(encoding='utf-8') == 'µs'
 
 
 if __name__ == '__main__':
