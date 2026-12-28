@@ -18,6 +18,7 @@ import types
 import unittest
 
 import labscript_utils.h5_lock, h5py
+import numpy as np
 
 import runmanager
 import runmanager.globals_file as globals_file
@@ -114,3 +115,19 @@ class LegacyGlobalsFileTests(unittest.TestCase):
             globals_file.get_globals_details({'scans': converted}),
             globals_file.get_globals_details({'scans': self.path}),
         )
+
+    def test_a_legacy_bytes_path_and_fixed_length_attributes_are_read(self):
+        with h5py.File(self.path, 'w') as file:
+            group = file.create_group('globals/scans')
+            group.attrs['x'] = np.bytes_('[1, 2]')
+            group.create_group('units').attrs['x'] = np.bytes_('ms')
+            group.create_group('expansion').attrs['x'] = np.bytes_('outer')
+            group.attrs['fixed'] = np.bytes_('3')
+            group['units'].attrs['fixed'] = np.bytes_('-')
+            group['expansion'].attrs['fixed'] = np.bytes_('')
+
+        groups = runmanager.get_all_groups(os.fsencode(self.path))
+        self.assertEqual(runmanager.get_globals(groups), {'scans': {
+            'x': ('[1, 2]', 'ms', 'outer'),
+            'fixed': ('3', '-', ''),
+        }})

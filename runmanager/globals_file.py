@@ -139,6 +139,7 @@ def default_toml_path(globals_file):
 
 @_locked
 def load_document(globals_file):
+    globals_file = os.fsdecode(globals_file)
     backend = detect_backend(globals_file)
     if backend == "toml":
         return load_toml_document(globals_file)
