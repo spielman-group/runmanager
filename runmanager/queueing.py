@@ -597,23 +597,22 @@ class QueueController:
 
     def get_save_data(self):
         with self._lock:
+            # Keep the row snapshots comparable to their TOML representation.
+            # Default shots and the session's progress are deliberately omitted.
+            items = [
+                {name: value for name, value in item.items() if name not in SESSION_ONLY_FIELDS}
+                for item in self._items
+                if not item['default_shot']
+            ]
+            for item in items:
+                if 'name_format' in item:
+                    item['name_format'] = list(item['name_format'])
             return {
                 'empty_queue_policy': self.empty_queue_policy,
                 'default_labscript_file': self.default_labscript_file,
                 'compile_mode': self.compile_mode,
                 'paused': self.paused,
-                # Left out: this session's state of each row, which restore_save_data
-                # discards and which would prompt a save after every offer, and the
-                # default shots, whose globals go stale and whose files may be gone.
-                'items': [
-                    {
-                        name: value
-                        for name, value in item.items()
-                        if name not in SESSION_ONLY_FIELDS
-                    }
-                    for item in self._items
-                    if not item['default_shot']
-                ],
+                'items': items,
             }
 
     def restore_save_data(self, state, restore_rows=True):

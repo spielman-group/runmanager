@@ -165,6 +165,23 @@ class QueueInConfigurationTests(unittest.TestCase):
 
         self.assertEqual(load_appconfig(config)['runmanager_state'], selection)
 
+    def test_quitting_after_loading_settings_preserves_the_different_saved_queue(self):
+        a, b, c = (os.path.join(self.directory, f'{name}.h5') for name in 'abc')
+        config = os.path.join(self.directory, 'runmanager.toml')
+        parked = self.session(a, b)
+        parked.queue_manager.set_paused(True)
+        parked.save_configuration(config)
+        saved = load_appconfig(config)['runmanager_state']['queue_state']
+
+        running = self.session(c)
+        running.load_configuration(config)
+        self.assertEqual(running.queue_controller.get_queue_paths(), [c])
+        running.ui.resize(running.ui.width() + 80, running.ui.height() + 80)
+        with mock.patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.No):
+            self.assertTrue(running.offer_to_save_changes('Quit runmanager', quitting=True))
+
+        self.assertEqual(load_appconfig(config)['runmanager_state']['queue_state'], saved)
+
     def test_profile_and_batch_restore_together_with_original_queue_naming(self):
         script = Path(self.directory, 'experiment.py')
         script.touch()
@@ -203,6 +220,12 @@ class QueueInConfigurationTests(unittest.TestCase):
         closing.ui.spin_naming_batch.setValue(7)
         path = os.path.join(self.directory, 'runmanager.toml')
         closing.save_configuration(path)
+
+        closing.load_configuration(path)
+        closing.ui.resize(closing.ui.width() + 80, closing.ui.height() + 80)
+        with mock.patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.No) as prompt:
+            self.assertTrue(closing.offer_to_save_changes('Quit runmanager', quitting=True))
+        prompt.assert_not_called()
 
         starting = self.session()
         configure_naming(starting)

@@ -3534,6 +3534,11 @@ class RunManager(LabscriptGuiApplication):
         # autosave on quit cannot remove the saved selections without asking.
         for key in unrestored_globals:
             self.last_save_data[key] = runmanager_config[key]
+        if not at_startup:
+            # These rows were left on disk. Treat replacing them as a queue
+            # edit even if the live queue did not change during the load.
+            saved_items = queue_state.get('items', []) if isinstance(queue_state, dict) else []
+            self.last_save_data['queue_state']['items'] = saved_items
 
     def compile_run_file(self, labscript_file, run_file):
         """Return ``(success, error)``: whether the file compiled and, if not, its traceback."""
