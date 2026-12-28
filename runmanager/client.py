@@ -12,6 +12,7 @@ PROVIDER_NONE = 'none'
 # How Engage adds its batch to the queue: as a sequence of its own or to the
 # last one, with the queue emptied first or not. See engage():
 SUBMISSION_MODE_NEW_SEQUENCE = 'new_sequence'
+SUBMISSION_MODE_PREPEND = 'prepend'
 SUBMISSION_MODE_LAST_SEQUENCE = 'last_sequence'
 SUBMISSION_MODE_NEW_SEQUENCE_CLEAR_QUEUE = 'new_sequence_clear_queue'
 SUBMISSION_MODE_LAST_SEQUENCE_CLEAR_QUEUE = 'last_sequence_clear_queue'
@@ -441,6 +442,10 @@ class RunmanagerClient(ZMQClient):
 
             ``SUBMISSION_MODE_NEW_SEQUENCE``
                 "Add shots to new sequence": the batch is a sequence of its own.
+            ``SUBMISSION_MODE_PREPEND``
+                Prepend a new sequence before all waiting shots, after any
+                shot already with BLACS. Uses Standard naming unless a
+                profile is given. Cannot join an existing sequence.
             ``SUBMISSION_MODE_LAST_SEQUENCE``
                 "Add shots to last sequence": the batch is added to the sequence
                 of the last shot queued or, with none queued, of the shot last
@@ -630,16 +635,29 @@ class RunmanagerClient(ZMQClient):
         """Reset the shot output folder to the default path"""
         return self.request('reset_shot_output_folder')
 
+    def prepend_default_shots(self, count, values=None):
+        """Queue a positive number of shots of the configured default script first.
+
+        Use the daily default sequence (index -1), ignoring scans. Supply a
+        dict of global values to override the active default expressions for
+        these shots only. Include all settings changed by the optimizer.
+        Returns receipts as for ``submit_shots``. These shots survive a queue
+        save and restore and use the usual analysis and default cleanup settings.
+        """
+        return self.request('prepend_default_shots', count, values=values)
+
     def submit_shots(
         self, entries, sequence_id=None, sequence_index=None, *,
-        naming_profile=None, batch_index=None,
+        naming_profile=None, batch_index=None, prepend=False,
     ):
         """Submit one shot per entry, each with the globals that entry names.
 
         ``entries`` is a list of ``{global_name: value}`` dicts; one entry is
         one shot, and every entry names the same globals. runmanager's window
-        is set to the last entry and left so, so that whoever is watching sees
-        what is running; globals no entry names are untouched.
+        is normally left at the last entry. With ``prepend=True``, leave the
+        window and globals unchanged and put a fresh sequence before all
+        waiting shots, after any shot already with BLACS. This uses Standard
+        naming unless a profile is given and cannot join an existing sequence.
 
         Returns one descriptor per entry, in the order submitted:
         ``{'shot_id', 'sequence_id', 'sequence_index', 'run_number', 'path'}``.
@@ -678,23 +696,25 @@ class RunmanagerClient(ZMQClient):
         active group has, and a ``sequence_id`` runmanager has no record of, of
         another labscript file, or sharing its id with another when no
         ``sequence_index`` is given. A batch refused while its entries are
-        evaluated sets no global, and one refused as it is queued is left at
-        its last entry; either way nothing is queued and nothing runs.
+        evaluated sets no global. An append refused as it is queued leaves
+        the window at its last entry. A prepend leaves globals untouched.
 
         An entry naming a global whose Scan? or JIT? box is ticked is refused
         too, with a ValueError that names the globals: the shot would run the
         scan, or a value read at compile time, and not the one submitted. The
         boxes are the caller's to manage, through get_scan_enabled,
         set_scan_enabled, get_jit_enabled and set_jit_enabled."""
-        naming = {}
+        options = {}
         if naming_profile is not None or batch_index is not None:
-            naming = dict(naming_profile=naming_profile, batch_index=batch_index)
+            options.update(naming_profile=naming_profile, batch_index=batch_index)
+        if prepend is not False:
+            options['prepend'] = prepend
         return self.request(
             'submit_shots',
             list(entries),
             sequence_id=sequence_id,
             sequence_index=sequence_index,
-            **naming,
+            **options,
         )
 
     def shot_status(self, shot_ids):

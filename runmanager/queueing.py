@@ -192,8 +192,8 @@ class RunmanagerQueueWidget(ShotQueueWidget):
     def set_display_items(self, display_items):
         selected_ids = set(self.selected_ids())
         display_items = list(display_items)
-        # Only the head can have been sent: it is the row that gets offered,
-        # and an outcome either retires it or leaves it there with a state.
+        # A failed or rejected shot stays red in the list while prepended
+        # work is ahead of it. Only the head can occupy the reserved row.
         sent = (
             display_items[0]
             if display_items and sent_to_blacs(display_items[0])
@@ -323,10 +323,17 @@ class QueueController:
         with self._lock:
             self.paused = bool(value)
 
-    def enqueue(self, items):
+    def enqueue(self, items, *, prepend=False):
         records = [self._normalise_item(item) for item in items]
         with self._lock:
-            self._items.extend(records)
+            if prepend:
+                # A cancellation still awaits BLACS's outcome or next request.
+                index = 0
+                if self._items and self._items[0]['state'] in (BLACS_RUNNING, BLACS_CANCELLED):
+                    index = 1
+                self._items[index:index] = records
+            else:
+                self._items.extend(records)
 
     def delete_rows(self, shot_ids):
         """Delete the queued shots with these ids.
@@ -388,11 +395,15 @@ class QueueController:
             self._items = kept
             return removed_paths, [dict(item) for item in kept]
 
-    def get_queue_paths(self):
-        """Return the paths of the queued shots, leaving out the shots
-        runmanager produced itself, whose sequence no batch joins."""
+    def get_queue_paths(self, *, include_defaults=True):
+        """Return reserved paths, skipping the daily defaults when looking for a sequence to join."""
         with self._lock:
-            return [item['path'] for item in self._items if not item['default_shot']]
+            return [
+                item['path'] for item in self._items
+                if include_defaults or (
+                    not item['default_shot'] and item['sequence_attrs'].get('sequence_index') != -1
+                )
+            ]
 
     def _status(self, item, queue_step, pending=False):
         """The shot_status record of a row. Call with the lock held.
@@ -657,12 +668,14 @@ class QueueController:
         with self._lock:
             if not self._items or self._items[0]['default_shot']:
                 return []
-            dropped = [item for item in self._items[1:] if item['default_shot']]
-            if dropped:
-                self._items = [self._items[0]] + [
-                    item for item in self._items[1:] if not item['default_shot']
-                ]
+            # A prepend can move a failed or rejected default behind other
+            # work. It has already reached BLACS and still needs its file.
+            dropped = [
+                item for item in self._items[1:]
+                if item['default_shot'] and not sent_to_blacs(item)
+            ]
             for item in dropped:
+                self._items.remove(item)
                 self._leave(
                     item, 'Dropped: work was queued ahead of this default shot.'
                 )
@@ -885,15 +898,15 @@ class QueueManager(QtCore.QObject):
         if self.thread.is_alive() and threading.current_thread() is not self.thread:
             self.thread.join(timeout=1)
 
-    def enqueue(self, items):
-        self.controller.enqueue(list(items))
+    def enqueue(self, items, *, prepend=False):
+        self.controller.enqueue(items, prepend=prepend)
         self.queueChanged.emit()
 
     def compile_ahead(self):
         """Ask the worker to compile the queued eager rows not yet compiled."""
         self.command_queue.put(('compile_ahead', ()))
 
-    def compile_shots(self, records, send_to_blacs, send_to_runviewer):
+    def compile_shots(self, records, send_to_blacs, send_to_runviewer, *, prepend=False):
         """Queue these records if send_to_blacs, and compile them.
 
         Returns the records, each now carrying its shot id and its batch's
@@ -907,7 +920,7 @@ class QueueManager(QtCore.QObject):
             record['shot_id'] = new_shot_id()
             record['send_to_runviewer'] = send_to_runviewer
         if send_to_blacs:
-            self.enqueue(records)
+            self.enqueue(records, prepend=prepend)
             self.compile_ahead()
             return records
         self.controller.track_unqueued(records)

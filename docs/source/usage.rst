@@ -576,6 +576,35 @@ failed or rejected row removes it. Deleting an unsent row discards it.
 Both *Empty queue, then add shots…* submission modes preserve every row already
 sent to BLACS, including failed or rejected rows.
 
+To run a batch first, hold *Engage* and choose *Prepend shots as new sequence
+(Standard naming)* with *BLACS* checked. The batch goes before waiting,
+failed and rejected shots, in the same order as a normal Engage. A shot
+already with BLACS keeps its place until BLACS reports back or asks again.
+The queue stays paused if it was paused. Once the batch finishes, requests
+continue with the previous queue. Failed shots retry and rejected shots block
+when they reach the front again.
+
+The same option is available remotely as
+``client.engage(submission_mode='prepend')`` or
+``client.submit_shots(entries, prepend=True)``. Both start a fresh sequence,
+using Standard naming even with another profile or a manual folder selected.
+Pass ``naming_profile`` and, if applicable, ``batch_index`` to override it.
+A prepend cannot join an existing sequence. Ordinary submissions still append.
+Prepending entries leaves the globals in the window and on disk unchanged.
+
+To use the configured default script and the day's default folder instead,
+call ``client.prepend_default_shots(15, values=standard_values)``. Supply a
+dictionary of global names and values, including every optimizer setting that
+must return to its standard value. Unspecified globals use their current
+Default expressions, which may include the last optimizer point. The request
+ignores scans and captures the expressions and overrides for later compilation.
+It works with either empty-queue policy. These shots have sequence index
+``-1`` and consume no numbered sequence. Like other submitted shots they have
+IDs, return receipts, follow the queue's compile mode and survive a saved
+queue restart. Lyse's *Delete default shots* setting applies after analysis.
+The experiment Agent exposes all three commands through ``describe`` and
+``call``.
+
 ``RunmanagerClient.delete_shots(shot_ids)`` applies the same rules as selecting
 rows and pressing Delete. Pass a single exact ``shot_id`` or a list of IDs
 from ``get_queue()`` or a submission receipt. IDs that have already left
@@ -631,7 +660,7 @@ the eager rows not yet compiled are compiled ahead.
 A shot that fails to compile leaves the queue at once, and its file is deleted. The output
 tab says which shot and why, and its ``shot_status`` record keeps the error. The rows
 behind it carry on. Nothing compiles it again, since a shot that always fails would be
-recompiled for ever: engage it again once the cause is fixed. A default shot that fails
+recompiled for ever: engage it again once the cause is fixed. An empty-queue shot that fails
 to compile is made again at BLACS's next request, and fails again until the cause is fixed
 (a known issue, in runmanager's ``KNOWN_ISSUES.md``).
 
@@ -665,13 +694,10 @@ its reason after an unsuccessful outcome. Aborted and failed default shots are
 retried by the next request; a rejected one is held until deleted or runmanager
 is restarted. A default shot can be deleted and is removed and submitted to
 lyse when it completes. An aborted or failed default row holds back the next
-one, because it is the head of the queue and is what the next request is
-offered. Default rows are left out of
-a saved queue configuration: their globals were read when they were produced,
-and their files live in the default directory for the day they were made, so
-restoring one in a later session would offer BLACS a stale shot ahead of real
-work. A runmanager with the same *When queue is empty* setting makes another as
-soon as it is asked.
+one until it succeeds, is deleted or another batch is prepended.
+Runmanager leaves automatically produced empty-queue shots out of a saved
+configuration so a restart cannot offer a stale shot. It saves explicitly
+requested ``prepend_default_shots`` rows with the rest of the queue.
 
 Default shots are deliberately gathered together rather than being given a
 numbered sequence directory each:
@@ -686,7 +712,7 @@ numbered sequence directory each:
     index, so the shot index advances just as it does for ordinary shots
     within their sequence directory. Successive default shots therefore
     accumulate rather than overwrite one another, and the numbering continues
-    from the existing files if runmanager is restarted.
+    from existing files and restored queue rows if runmanager is restarted.
 
 All of a day's default shots belong to one sequence, dated from the start of
 the day, whose ``sequence_index`` is ``-1``; each shot's run number is its place

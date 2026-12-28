@@ -41,7 +41,7 @@ import numpy as np
 from qtutils import inmain
 from qtutils.qt.QtCore import QCoreApplication, QEvent, Qt
 from qtutils.qt.QtGui import QStandardItemModel
-from qtutils.qt.QtWidgets import QApplication, QComboBox
+from qtutils.qt.QtWidgets import QApplication, QComboBox, QToolButton
 import runmanager
 import runmanager.globals_file as globals_file
 from runmanager.client import (
@@ -157,10 +157,13 @@ class SubmittingApp:
     ensure_editable_globals_file = RunManager.ensure_editable_globals_file
     get_queue_append_filepath = RunManager.get_queue_append_filepath
     get_submission_anchor = RunManager.get_submission_anchor
+    can_use_alternate_submission_mode = RunManager.can_use_alternate_submission_mode
+    update_engage_submission_menu_actions = RunManager.update_engage_submission_menu_actions
     compile_and_queue_shots = RunManager.compile_and_queue_shots
     reindex_run_file_infos = RunManager.reindex_run_file_infos
     name_run_files = RunManager.name_run_files
     prepare_queue_shot = RunManager.prepare_queue_shot
+    default_shot_records = RunManager.default_shot_records
     on_abort_clicked = RunManager.on_abort_clicked
     on_engage_clicked = RunManager.on_engage_clicked
     engage = RunManager.engage
@@ -221,6 +224,7 @@ class SubmittingApp:
         self.compiled = []
         self.sent_to_runviewer = []
         self.sequences = {}
+        self._default_shot_lock = threading.RLock()
         self.queue_controller = QueueController()
         self.queue_manager = QueueManager(
             self.queue_controller,
@@ -231,9 +235,9 @@ class SubmittingApp:
         )
         submit_batch = self.queue_manager.compile_shots
 
-        def compile_shots(records, send_to_blacs, send_to_runviewer):
+        def compile_shots(records, send_to_blacs, send_to_runviewer, *, prepend=False):
             self.batches.append(records)
-            return submit_batch(records, send_to_blacs, send_to_runviewer)
+            return submit_batch(records, send_to_blacs, send_to_runviewer, prepend=prepend)
 
         self.queue_manager.compile_shots = compile_shots
 
@@ -329,6 +333,47 @@ class SubmitShotsTests(RemoteCommandTestCase):
     def expressions(self):
         """The expressions the window is left holding."""
         return self.request(self.client.get_values, raw=True)
+
+    def test_engage_menu_prepends_ahead_of_a_compile_in_progress(self):
+        app = self.app
+        app.ui.pushButton_engage = QToolButton()
+        RunManager.setup_engage_submission_menu(app)
+        [action] = [a for a in app.engage_submission_menu.actions() if 'Prepend' in a.text()]
+        [first] = self.submit({'x': 1})
+        wait_for(lambda: bool(app.queue_controller.get_compiling_paths()))
+        action.trigger()
+        app.compiling.set()
+        wait_for(lambda: len(app.compiled) == 2)
+        rows = self.request(self.client.get_queue)
+        self.assertEqual([row['path'] for row in rows], [app.compiled[1], self.anchor, first['path']])
+
+    def test_prepend_bypasses_dataset_and_manual_folder_without_changing_the_campaign(self):
+        app = self.app
+        app.exp_config = labconfig(self.directory, naming_profiles={'Dataset': DATASET_NAMING})
+        app.shot_naming_profiles = {'Standard': False, 'dataset': True}
+        app.shot_naming_profile = 'dataset'
+        app.shot_naming_batch_index = 8
+        app.queue_compile_mode_combo.currentData = lambda: COMPILE_MODE_LAZY
+        [first] = self.submit({'x': 7}, naming_profile='dataset')
+        before = app.queue_controller.get_save_data()['items']
+        warmups = self.submit({'x': 1}, {'x': 2}, prepend=True)
+        engaged = self.request(self.client.engage, submission_mode='prepend')
+        self.assertEqual(self.expressions()['x'], '7 # metres')
+        for shot in engaged + warmups:
+            self.assertNotIn('Batch_', shot['path'])
+            self.assertNotEqual(os.path.dirname(shot['path']), self.directory)
+        rows = app.queue_controller.get_save_data()['items']
+        self.assertEqual(rows[3:], before)
+        self.assertEqual([r['shot_id'] for r in rows[:3]], [r['shot_id'] for r in engaged + warmups])
+        [next_shot] = self.submit({'x': 8}, naming_profile='dataset')
+        self.assertEqual(next_shot['sequence_index'], first['sequence_index'] + 1)
+        self.assertIn('Batch_08', next_shot['path'])
+        with self.assertRaises(ValueError):
+            self.submit({'x': 3}, prepend=True, sequence_id=first['sequence_id'])
+        with self.assertRaises(ValueError):
+            self.request(self.client.engage, 'prepend', dry_run=True)
+        with self.assertRaises(TypeError):
+            self.submit({'x': 3}, prepend='False')
 
     def test_new_engage_and_submit_rows_keep_the_compile_mode_they_were_given(self):
         combo = QComboBox()
@@ -1922,6 +1967,85 @@ class ShotNamingControlsTests(RemoteCommandTestCase):
 
 
 class DefaultShotControlsTests(RemoteCommandTestCase):
+    def test_prepend_defaults_freezes_overrides_and_reserves_daily_numbers_across_restart(self):
+        app = self.app
+        app.exp_config = labconfig(self.directory, filename_prefix_format='{globals[x]}_default')
+        script = Path(self.directory, 'standard.py')
+        script.touch()
+        self.request(self.client.set_default_labscript_file, str(script))
+        self.request(self.client.set_compile_mode, 'lazy')
+        path = os.path.join(self.directory, 'globals.toml')
+        globals_file.new_globals_file(path)
+        runmanager.new_group(path, 'group')
+        runmanager.new_global(path, 'group', 'x')
+        globals_file.set_field(path, 'group', 'x', 'default', '99')
+        app.get_active_groups = lambda interactive: {'group': path}
+        app.queue_manager.set_paused(True)
+        first = self.request(self.client.prepend_default_shots, 2, values={'x': 1})
+        saved = save_appconfig(
+            Path(self.directory, 'queue.toml'), {'queue_state': app.queue_controller.get_save_data()}
+        )
+        app.sequences.clear()
+        app.queue_manager.restore_save_data(load_appconfig(saved)['queue_state'])
+        [second] = self.request(self.client.prepend_default_shots, 1, values={'x': 2})
+        self.assertEqual([r['run_number'] for r in first + [second]], [0, 1, 2])
+        self.assertEqual(self.request(self.client.queue_exchange)['state'], 'paused')
+        self.assertEqual(self.request(self.client.get_values)['x'], 99)
+        self.assertIsNone(app.get_queue_append_filepath())
+        app.queue_manager.set_paused(False)
+        for record, x in zip([second] + first, [2, 1, 1]):
+            self.assertEqual(self.request(self.client.queue_exchange)['state'], 'pending')
+            wait_for(lambda: app.queue_controller.get_queue()[0]['compile'] == COMPILE_COMPILED)
+            offered = self.request(self.client.queue_exchange)
+            self.assertEqual(offered['shot_id'], record['shot_id'])
+            with h5py.File(record['path'], 'r') as shot:
+                self.assertEqual(shot.attrs['sequence_index'], -1)
+                self.assertEqual(shot.attrs['shot_id'], record['shot_id'])
+                self.assertEqual(shot['globals'].attrs['x'], x)
+            app.queue_manager.shot_finished(record['shot_id'], 'completed')
+        self.assertIsNone(app.queue_controller.get_queue_state()['last_sent_from_queue'])
+
+    def test_prepend_defaults_during_idle_compile_and_abort_after_failure(self):
+        app = self.app
+        app.child_ready = threading.Event()
+        submit = self.client.prepend_default_shots
+        with self.assertRaises(FileNotFoundError):
+            self.request(submit, 1)
+        script = Path(self.directory, 'idle.py')
+        script.touch()
+        self.request(self.client.set_default_labscript_file, str(script))
+        self.request(self.client.set_empty_queue_policy, 'default_labscript')
+        for count in (0, -1, True, 1.5):
+            with self.assertRaises(ValueError):
+                self.request(submit, count)
+        with self.assertRaises(ValueError):
+            self.request(submit, 1, values={'unknown': 1})
+        self.assertEqual(self.request(self.client.get_queue), [])
+        started = queue.Queue()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def compile_shot(script, path):
+            started.put(path)
+            return release.wait(10), ''
+
+        app.queue_manager.compile_run_file_callback = compile_shot
+        self.request(self.client.queue_exchange)
+        wait_for(lambda: not started.empty())
+        idle = started.get_nowait()
+        a, b = self.request(submit, 2)
+        self.assertEqual(len({idle, a['path'], b['path']}), 3)
+        release.set()
+        wait_for(lambda: all(r['compile'] == COMPILE_COMPILED for r in app.queue_controller.get_queue()))
+        offer = self.request(self.client.queue_exchange)
+        self.assertEqual(offer['shot_id'], a['shot_id'])
+        wait_for(lambda: not os.path.exists(idle))
+        self.request(self.client.queue_exchange, dict(offer, status='failed'), False)
+        self.request(self.client.abort)
+        self.assertFalse(os.path.exists(b['path']))
+        self.assertTrue(os.path.exists(a['path']))
+        self.assertEqual(self.request(self.client.queue_exchange)['shot_id'], a['shot_id'])
+
     def make_app(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

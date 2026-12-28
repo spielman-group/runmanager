@@ -103,6 +103,7 @@ from runmanager.client import (
     SUBMISSION_MODE_LAST_SEQUENCE_CLEAR_QUEUE,
     SUBMISSION_MODE_NEW_SEQUENCE,
     SUBMISSION_MODE_NEW_SEQUENCE_CLEAR_QUEUE,
+    SUBMISSION_MODE_PREPEND,
     SequenceRefused,
 )
 from runmanager.analysis_submission import (
@@ -151,11 +152,14 @@ process_tree = ProcessTree.instance()
 process_tree.zlock_client.set_process_name(APPLICATION_NAME)
 
 SubmissionMode = collections.namedtuple(
-    'SubmissionMode', ['joins_sequence', 'clears_queue']
+    'SubmissionMode', ['joins_sequence', 'clears_queue', 'prepend'], defaults=[False]
 )
 
 # See get_submission_anchor for which shot a joining batch is numbered after.
 SUBMISSION_MODES = {
+    SUBMISSION_MODE_PREPEND: SubmissionMode(
+        joins_sequence=False, clears_queue=False, prepend=True
+    ),
     SUBMISSION_MODE_NEW_SEQUENCE: SubmissionMode(
         joins_sequence=False, clears_queue=False
     ),
@@ -1902,6 +1906,15 @@ class RunManager(LabscriptGuiApplication):
         self.engage_new_sequence_action.setStatusTip(
             'Submit the new batch as a new shot sequence.'
         )
+        self.engage_prepend_action = self.engage_submission_menu.addAction(
+            'Prepend shots as new sequence (Standard naming)'
+        )
+        self.engage_prepend_action.triggered.connect(
+            lambda: self.on_engage_clicked(submission_mode=SUBMISSION_MODE_PREPEND)
+        )
+        self.engage_prepend_action.setStatusTip(
+            'Put shots before waiting and failed shots, after any shot already with BLACS.'
+        )
         self.engage_last_sequence_action = self.engage_submission_menu.addAction(
             'Add shots to last sequence'
         )
@@ -1954,7 +1967,7 @@ class RunManager(LabscriptGuiApplication):
         # A default shot belongs to the day's default sequence, which no batch
         # joins, so it is passed over here and offer_shot() does not record one
         # as the shot last sent.
-        queue_paths = self.queue_controller.get_queue_paths()
+        queue_paths = self.queue_controller.get_queue_paths(include_defaults=False)
         if not queue_paths:
             return None
         return os.path.abspath(queue_paths[-1])
@@ -1976,7 +1989,7 @@ class RunManager(LabscriptGuiApplication):
         return self.get_queue_append_filepath() or last_sent
 
     def can_use_alternate_submission_mode(self):
-        """Whether the alternate submission modes are on offer.
+        """Whether the modes that join a sequence or empty the queue are on offer.
 
         They need BLACS ticked, and a last sequence for their wording to name."""
         return (
@@ -1985,6 +1998,7 @@ class RunManager(LabscriptGuiApplication):
         )
 
     def update_engage_submission_menu_actions(self):
+        self.engage_prepend_action.setEnabled(self.ui.checkBox_run_shots.isChecked())
         enabled = self.can_use_alternate_submission_mode()
         self.engage_last_sequence_action.setEnabled(enabled)
         self.engage_new_sequence_clear_queue_action.setEnabled(enabled)
@@ -2068,12 +2082,9 @@ class RunManager(LabscriptGuiApplication):
                 raise ValueError(f'Unknown submission mode {submission_mode!r}.')
             send_to_blacs = not dry_run and self.ui.checkBox_run_shots.isChecked()
             send_to_runviewer = self.ui.checkBox_view_shots.isChecked()
-            mode = SUBMISSION_MODES[submission_mode]
             if (
-                mode.joins_sequence or mode.clears_queue or sequence is not None
+                submission_mode != SUBMISSION_MODE_NEW_SEQUENCE or sequence is not None
             ) and not send_to_blacs:
-                # Joining a sequence, or emptying the queue, is about the queue
-                # -- so with nothing going to BLACS there is nothing for it to do.
                 raise ValueError(
                     "Alternate queue submission modes, and joining a sequence, "
                     "require 'BLACS' to be selected, and are not for a dry run."
@@ -2141,6 +2152,11 @@ class RunManager(LabscriptGuiApplication):
         mode = SUBMISSION_MODES[submission_mode]
         if not batch:
             raise ValueError('No shots to compile: a global that is expanded over has no values.')
+        if mode.prepend:
+            if sequence is not None:
+                raise ValueError('Prepending shots requires a new sequence.')
+            if naming_profile is None:
+                naming_profile = 'Standard'
         indexed_path_base = self.get_submission_anchor(submission_mode)
         labscript_file = self.ui.lineEdit_labscript_file.text()
         if not labscript_file:
@@ -2188,6 +2204,8 @@ class RunManager(LabscriptGuiApplication):
                     f'Cannot add shots to sequence {sequence_id}: runmanager has no record of '
                     'it, or has two and was not told which'
                 )
+            if keys[0][1] == -1:
+                raise SequenceRefused('Cannot join the daily default sequence.')
             indexed_path_base, sequence_attrs, index_start, name_format = (
                 self.sequences[keys[0]]
             )
@@ -2263,7 +2281,7 @@ class RunManager(LabscriptGuiApplication):
             next_run = max(last['run_no'] + 1, self.sequences.get(key, (None, None, 0))[2])
             self.sequences[key] = (last['path'], last['sequence_attrs'], next_run, name_format)
         return self.queue_manager.compile_shots(
-            queue_records, send_to_blacs, send_to_runviewer
+            queue_records, send_to_blacs, send_to_runviewer, prepend=mode.prepend
         )
 
     def on_abort_clicked(self):
@@ -3801,9 +3819,13 @@ class RunManager(LabscriptGuiApplication):
         return run_files
 
     def prepare_queue_shot(self, item, default_globals=False):
-        active_groups = item.get('active_groups') or inmain(
-            self.get_active_groups, interactive=False
-        )
+        if item['sequence_attrs'].get('sequence_index') == -1:
+            active_groups = item['active_groups']
+            default_globals = True
+        else:
+            active_groups = item.get('active_groups') or inmain(
+                self.get_active_groups, interactive=False
+            )
         sequence_globals, runglobals = runmanager.get_queue_compile_globals(
             active_groups, item.get('frozen_globals'), default_globals=default_globals
         )
@@ -3874,6 +3896,45 @@ class RunManager(LabscriptGuiApplication):
         thread.start()
         return None
 
+    def default_shot_records(self, labscript_file, active_groups, count, frozen=None):
+        """Reserve consecutive names in the day's default sequence for either producer."""
+        _, runglobals = runmanager.get_queue_compile_globals(
+            active_groups, frozen, default_globals=True
+        )
+        attrs, folder, prefix = runmanager.new_sequence_details(
+            labscript_file, config=self.exp_config, default=True, subdirectory_in_prefix=True
+        )
+        key = (attrs['sequence_id'], attrs['sequence_index'])
+        records = []
+        # The idle preparer and a submission can both reserve paths before
+        # either writes a file. A restart can leave unwritten rows too.
+        with self._default_shot_lock:
+            if key in self.sequences:
+                start = self.sequences[key][2]
+            else:
+                # A restored lazy shot may have a different filename prefix
+                # because its globals differ. Its run number is still reserved.
+                _, start = runmanager.next_run_file(folder, prefix, runglobals)
+                for row in self.queue_controller.get_queue():
+                    if (row['sequence_id'], row['sequence_index']) == key:
+                        start = max(start, row['run_number'] + 1)
+            taken = set(self.queue_controller.get_queue_paths())
+            taken.update(self.queue_controller.get_compiling_paths())
+            for _ in range(count):
+                path, index = runmanager.next_run_file(folder, prefix, runglobals, start, taken=taken)
+                start = index + 1
+                records.append({
+                    'path': path,
+                    'labscript_file': labscript_file,
+                    'active_groups': active_groups,
+                    'sequence_attrs': attrs,
+                    'run_no': index,
+                    'n_runs': start,
+                    'send_to_runviewer': False,
+                })
+            self.sequences[key] = (path, attrs, start, None)
+        return records
+
     def prepare_default_shot(self, labscript_file, generation):
         """Write and compile one default shot, and leave it ready to hand over."""
         row = None
@@ -3881,36 +3942,9 @@ class RunManager(LabscriptGuiApplication):
         try:
             send_to_runviewer = inmain(self.ui.checkBox_view_shots.isChecked)
             active_groups = inmain(self.get_active_groups, interactive=False)
-            _, runglobals = runmanager.get_queue_compile_globals(
-                active_groups, default_globals=True
-            )
-            sequence_attrs, output_folder, filename_prefix = (
-                runmanager.new_sequence_details(
-                    labscript_file,
-                    config=self.exp_config,
-                    default=True,
-                    subdirectory_in_prefix=True,
-                )
-            )
-            key = (sequence_attrs['sequence_id'], sequence_attrs['sequence_index'])
-            # After a restart, numbered on from the folder's files:
-            start = self.sequences[key][2] if key in self.sequences else None
-            run_file, default_index = runmanager.next_run_file(
-                output_folder, filename_prefix, runglobals, start
-            )
-            self.sequences[key] = (run_file, sequence_attrs, default_index + 1, None)
-            # No shot_id, deliberately: a file without one is visibly not a shot
-            # anybody submitted, which is what a caller matching results to what
-            # it asked for needs. Numbered within the day's default sequence.
-            shot = {
-                'path': run_file,
-                'labscript_file': labscript_file,
-                'active_groups': active_groups,
-                'sequence_attrs': sequence_attrs,
-                'run_no': default_index,
-                'n_runs': default_index + 1,
-                'send_to_runviewer': False,
-            }
+            # Idle shots are compiled before enqueue, deliberately without a shot_id.
+            [shot] = self.default_shot_records(labscript_file, active_groups, 1)
+            run_file = shot['path']
             if not self.queue_manager.compile_shot(shot, default_globals=True)[0]:
                 raise RuntimeError(
                     f'Compilation failed for {os.path.basename(run_file)}'
@@ -4074,7 +4108,7 @@ class RunManager(LabscriptGuiApplication):
             # was empty is now out of date:
             self.discard_default_shot()
         agnostic_path = shared_drive.path_to_agnostic(item['path'])
-        if not item['default_shot']:
+        if not item['default_shot'] and item['sequence_attrs'].get('sequence_index') != -1:
             sequence = None
             if item['sequence_attrs']:
                 sequence = dict(item['sequence_attrs']), item['run_no'], item.get('name_format')
@@ -4462,11 +4496,15 @@ class RunmanagerServer(ZMQServer):
         """Make the shots the globals expand into and queue them, as Engage does;
         returns a receipt per shot. submission_mode: 'new_sequence' (default),
         'last_sequence' to join the last one, or either + '_clear_queue' to empty
-        the queue first. To join an earlier sequence instead, pass its sequence_id
+        the queue first. 'prepend' puts a fresh sequence before waiting shots
+        with Standard naming unless a profile is given. To join an earlier
+        sequence in other modes, pass its sequence_id
         and sequence_index, as a receipt gives them. dry_run=True compiles every
         shot without running it, using no sequence index and yielding to queued
         shots; shot_status gives the results. A fresh sequence may explicitly
         select naming_profile and batch_index for the computed output folder."""
+        if submission_mode == SUBMISSION_MODE_PREPEND and sequence_index is not None:
+            raise ValueError('Prepending shots requires a new sequence.')
         self.app.wait_until_preparse_complete()
         sequence = None if sequence_id is None else (sequence_id, sequence_index)
         if naming_profile is None and batch_index is None:
@@ -4667,15 +4705,55 @@ class RunmanagerServer(ZMQServer):
         """Return the shot output folder to the default."""
         self.app.on_reset_shot_output_folder_clicked(None)
 
+    def handle_prepend_default_shots(self, count, values=None):
+        """Prepend count shots of the configured default script in the daily
+        default sequence (-1). Return receipts. values overrides active defaults
+        by name for these shots only. Scans are ignored. Supply every setting
+        that must differ from the last submission."""
+        if type(count) is not int or count < 1:
+            raise ValueError('count must be a positive integer.')
+        if values is not None and not isinstance(values, dict):
+            raise TypeError('values must be a dict of global names and values.')
+        state = self.app.queue_controller.get_queue_state()
+        script = state['default_labscript_file']
+        if not script or not os.path.isfile(script):
+            raise FileNotFoundError(f'Default-shot labscript file does not exist: {script}')
+        self.app.wait_until_preparse_complete()
+        groups, details, locations = self._get_active_global_locations()
+        frozen = {
+            name: details[group][name]['default'] for name, (_, group) in locations.items()
+        }
+        for name, value in (values or {}).items():
+            if name not in frozen:
+                raise ValueError(f'Global {name} not found in any active group')
+            frozen[name] = self._coerce_remote_expression(value, name)
+        records = self.app.default_shot_records(script, groups, count, frozen)
+        # These are requested shots with IDs, unlike a disposable idle shot.
+        for record in records:
+            record.update(frozen_globals=frozen, compile_mode=state['compile_mode'], compiled=False)
+        queued = self.app.queue_manager.compile_shots(
+            records, True, self.handle_get_view_shots(), prepend=True
+        )
+        return [shot_receipt(record) for record in queued]
+
     def handle_submit_shots(
         self, entries, sequence_id=None, sequence_index=None, *,
-        naming_profile=None, batch_index=None,
+        naming_profile=None, batch_index=None, prepend=False,
     ):
         """Make and queue one shot per entry, each a {name: value} dict of the
         globals it sets; returns a receipt per shot. To add to an earlier
         submission's sequence, pass its sequence_id and sequence_index. A fresh
         sequence can select naming_profile and batch_index without changing the
-        window's naming selection."""
+        window's naming selection. prepend=True puts a new sequence before
+        waiting shots, using Standard unless a profile is given, and leaves
+        globals untouched."""
+        if not isinstance(prepend, bool):
+            raise TypeError('prepend must be a bool.')
+        if prepend:
+            if sequence_id is not None or sequence_index is not None:
+                raise ValueError('Prepending shots requires a new sequence.')
+            if naming_profile is None:
+                naming_profile = 'Standard'
         # Every entry is evaluated before any shot is made, and the batch is made in
         # one go, since a filename and a run number are claimed by the batch being
         # made. A refusal therefore queues nothing.
@@ -4741,13 +4819,19 @@ class RunmanagerServer(ZMQServer):
                     f"produce {len(pairs)}. Expanded by: {', '.join(expanding) or 'none'}."
                 )
             batch.append(pairs[0])
-        self.handle_set_values(entries[-1])
+        if prepend:
+            mode = SUBMISSION_MODE_PREPEND
+        else:
+            self.handle_set_values(entries[-1])
+            mode = (
+                SUBMISSION_MODE_NEW_SEQUENCE if sequence_id is None else SUBMISSION_MODE_LAST_SEQUENCE
+            )
         # Joined by id, not by the queue's last shot, which is whoever
         # submitted last: an operator's Engage in between would otherwise take
         # the session's later shots into the operator's sequence.
         records = inmain(
             self.app.compile_and_queue_shots,
-            SUBMISSION_MODE_NEW_SEQUENCE if sequence_id is None else SUBMISSION_MODE_LAST_SEQUENCE,
+            mode,
             True,
             send_to_runviewer,
             batch,

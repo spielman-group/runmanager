@@ -73,6 +73,24 @@ def queued_shot(path, **kwargs):
 
 
 class QueueIdentityTests(unittest.TestCase):
+    def test_prepend_keeps_the_shot_in_blacs_until_its_outcome(self):
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                queue = QueueController()
+                queue.enqueue([queued_shot('active.h5'), queued_shot('waiting.h5')])
+                active = queue.offer_next()['shot_id']
+                if cancel:
+                    queue.delete_rows([active])
+                before = queue.get_queue()
+                queue.enqueue([queued_shot('a.h5'), queued_shot('b.h5')], prepend=True)
+                rows = queue.get_queue()
+                self.assertEqual([rows[0], rows[-1]], before)
+                self.assertEqual(
+                    [os.path.basename(row['path']) for row in rows[1:3]], ['a.h5', 'b.h5']
+                )
+                queue.shot_finished(active, 'completed')
+                self.assertEqual(queue.offer_next()['shot_id'], rows[1]['shot_id'])
+
     def test_queued_shots_have_distinct_ids_that_survive_save_and_restore(self):
         controller = QueueController()
         controller.enqueue([queued_shot('/tmp/shot_a.h5'), queued_shot('/tmp/shot_b.h5')])
@@ -197,6 +215,28 @@ class QueuePauseTests(unittest.TestCase):
 
 
 class QueueOfferTests(unittest.TestCase):
+    def test_prepend_passes_failed_and_rejected_shots_without_discarding_them(self):
+        for status in ('failed', 'rejected'):
+            for idle in (True, False):
+                with self.subTest(status=status, idle=idle):
+                    controller = QueueController()
+                    controller.enqueue([queued_shot('original.h5', default_shot=idle)])
+                    original = controller.offer_next()['shot_id']
+                    controller.shot_finished(original, status, 'fault')
+                    controller.enqueue([queued_shot('later.h5')])
+                    before = controller.get_queue()
+                    controller.enqueue([queued_shot('warmup.h5')], prepend=True)
+                    self.assertEqual(controller.drop_overtaken_default_shots(), [])
+                    offered = controller.offer_next()
+                    self.assertTrue(offered['path'].endswith('warmup.h5'))
+                    self.assertEqual(controller.get_queue()[1:], before)
+                    controller.shot_finished(offered['shot_id'], 'completed')
+                    if status == 'failed':
+                        self.assertEqual(controller.offer_next()['shot_id'], original)
+                    else:
+                        self.assertIsNone(controller.offer_next())
+                        self.assertEqual(controller.get_queue()[1]['queue'], 'blocked')
+
     def test_offered_shot_stays_at_the_head_of_the_queue(self):
         controller = QueueController()
         controller.enqueue(

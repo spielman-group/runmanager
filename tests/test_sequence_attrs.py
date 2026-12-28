@@ -107,8 +107,9 @@ class DefaultSequenceTests(unittest.TestCase):
         app.output_box = types.SimpleNamespace(
             output=lambda text, red=False: app.said.append(text)
         )
+        app.queue_controller = QueueController()
         app.queue_manager = QueueManager(
-            QueueController(),
+            app.queue_controller,
             app.prepare_queue_shot,
             lambda labscript_file, run_file: (True, ''),
             lambda run_file: None,

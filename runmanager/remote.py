@@ -62,6 +62,7 @@ is_output_folder_default = _default_client.is_output_folder_default
 reset_shot_output_folder = _default_client.reset_shot_output_folder
 shot_status = _default_client.shot_status
 submit_shots = _default_client.submit_shots
+prepend_default_shots = _default_client.prepend_default_shots
 get_queue = _default_client.get_queue
 delete_shots = _default_client.delete_shots
 test_compile = _default_client.test_compile
